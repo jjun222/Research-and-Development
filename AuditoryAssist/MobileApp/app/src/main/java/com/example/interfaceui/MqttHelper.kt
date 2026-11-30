@@ -1,78 +1,124 @@
 package com.example.interfaceui
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import info.mqtt.android.service.MqttAndroidClient
 import org.eclipse.paho.client.mqttv3.*
+import org.json.JSONObject
 import java.util.concurrent.CopyOnWriteArraySet
 
 class MqttHelper private constructor(
-    private val app: Context,
-    private val serverUri: String,
-    clientId: String = "android-" + System.currentTimeMillis()
+    context: Context,
+    val currentServerUri: String,
+    clientId: String
 ) {
-    private val client = MqttAndroidClient(app, serverUri, clientId)
+    private val client = MqttAndroidClient(
+        context.applicationContext,
+        currentServerUri,
+        clientId
+    )
 
-    // 레거시 단일 리스너
-    var messageListener: ((topic: String, message: String) -> Unit)? = null
-
-    // 멀티 리스너
     private val listeners = CopyOnWriteArraySet<(String, String) -> Unit>()
+    private val topics = CopyOnWriteArraySet<Pair<String, Int>>()
 
-    // 재구독용 저장
-    private val subscribedTopics = CopyOnWriteArraySet<Pair<String, Int>>()
+    var messageListener: ((String, String) -> Unit)? = null
 
-    val currentServerUri: String
-        get() = serverUri
+    val isConnected: Boolean
+        get() = runCatching { client.isConnected }.getOrDefault(false)
 
-    internal fun snapshotListeners(): List<(String, String) -> Unit> = listeners.toList()
-    internal fun snapshotSubscriptions(): Set<Pair<String, Int>> = subscribedTopics.toSet()
+    @Volatile
+    var lastServerReply: Long = 0L
+        private set
+
+    @Volatile
+    var serverOffline = false
+        private set
+
+    @Volatile
+    var recentFireUntil: Long = 0L
+        private set
+
+    private val waiters = mutableListOf<(Throwable?) -> Unit>()
 
     private val options = MqttConnectOptions().apply {
         isAutomaticReconnect = true
         isCleanSession = false
         connectionTimeout = 10
         keepAliveInterval = 30
-        setWill("clients/$clientId/lwt", "offline".toByteArray(), 1, true)
+        setWill(
+            "clients/$clientId/lwt",
+            "offline".toByteArray(),
+            1,
+            true
+        )
     }
-
-    @Volatile
-    private var connecting = false
 
     init {
         client.setCallback(object : MqttCallbackExtended {
             override fun connectComplete(reconnect: Boolean, serverURI: String?) {
-                Log.d(TAG, "MQTT connectComplete (reconnect=$reconnect, uri=$serverURI)")
-
-                // 초기 연결 / 재연결 / 브로커 전환 후 구독 복구
-                subscribedTopics.forEach { (topic, qos) ->
-                    try {
-                        client.subscribe(topic, qos, null, null)
-                        Log.d(TAG, "subscribed on connectComplete: $topic")
-                    } catch (e: Exception) {
-                        Log.w(TAG, "subscribe restore failed: $topic", e)
-                    }
+                Log.d(TAG, "MQTT connected: reconnect=$reconnect, uri=$serverURI")
+                topics.forEach { (topic, qos) ->
+                    subscribeNow(topic, qos)
                 }
             }
 
             override fun connectionLost(cause: Throwable?) {
-                Log.w(TAG, "MQTT connectionLost", cause)
+                lastServerReply = 0L
+                serverOffline = false
+                Log.w(TAG, "MQTT connection lost", cause)
             }
 
             override fun messageArrived(topic: String?, message: MqttMessage?) {
-                val t = topic ?: return
-                val m = message?.toString() ?: ""
+                if (topic == null || message == null) return
 
-                for (cb in listeners) {
-                    runCatching { cb(t, m) }
+                val body = message.toString()
+                updateHomeStatus(topic, body, message.isRetained)
+
+                listeners.forEach { callback ->
+                    runCatching { callback(topic, body) }
+                        .onFailure { Log.w(TAG, "Listener failed: $topic", it) }
                 }
 
-                messageListener?.invoke(t, m)
-                Log.d(TAG, "MQTT messageArrived topic=$t payload=$m")
+                messageListener?.invoke(topic, body)
             }
 
             override fun deliveryComplete(token: IMqttDeliveryToken?) = Unit
         })
+    }
+
+    private fun updateHomeStatus(topic: String, body: String, retained: Boolean) {
+        // 구독 직후 다시 전달된 과거 상태로 현재 연결을 확정하지 않는다.
+        if (retained) return
+        if (topic != SERVER_HELLO && topic != SERVER_STATUS && topic != FIRE) return
+
+        val data = runCatching { JSONObject(body) }.getOrNull() ?: return
+        val now = SystemClock.elapsedRealtime()
+
+        if (topic == FIRE) {
+            if (data.optString("type") != "fire_confirmed") return
+
+            val age = System.currentTimeMillis() - data.optLong("ts_ms")
+            if (age in -5_000L..60_000L) {
+                recentFireUntil = now + 60_000L - age.coerceAtLeast(0L)
+            }
+            return
+        }
+
+        if (data.optString("id") != "server") return
+
+        if (topic == SERVER_STATUS && data.optString("status") == "offline") {
+            // 서버의 Last Will에는 서버 시작 시각이 들어갈 수 있다.
+            // 실제 전달된 offline 메시지는 ts_ms의 나이로 무시하지 않는다.
+            serverOffline = true
+            lastServerReply = 0L
+        } else if (topic == SERVER_HELLO || data.optString("status") == "online") {
+            val age = System.currentTimeMillis() - data.optLong("ts_ms")
+            if (age in -5_000L..90_000L) {
+                lastServerReply = now - age.coerceAtLeast(0L)
+                serverOffline = false
+            }
+        }
     }
 
     fun addMessageListener(callback: (String, String) -> Unit) {
@@ -87,30 +133,51 @@ class MqttHelper private constructor(
         onConnected: (() -> Unit)? = null,
         onError: ((Throwable) -> Unit)? = null
     ) {
-        if (client.isConnected) {
+        // 여러 화면이 동시에 연결을 요청해도 같은 연결 시도의 결과를 받는다.
+        val ready = synchronized(waiters) {
+            if (isConnected) {
+                true
+            } else {
+                waiters.add { error ->
+                    if (error == null) onConnected?.invoke()
+                    else onError?.invoke(error)
+                }
+                if (waiters.size > 1) return
+                false
+            }
+        }
+
+        if (ready) {
             onConnected?.invoke()
             return
         }
-        if (connecting) return
 
-        connecting = true
         try {
             client.connect(options, null, object : IMqttActionListener {
                 override fun onSuccess(asyncActionToken: IMqttToken?) {
-                    connecting = false
-                    Log.d(TAG, "MQTT connected")
-                    onConnected?.invoke()
+                    finishConnect(null)
                 }
 
-                override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
-                    connecting = false
-                    Log.e(TAG, "MQTT connect failed", exception)
-                    onError?.invoke(exception ?: Exception("connect failed"))
+                override fun onFailure(
+                    asyncActionToken: IMqttToken?,
+                    exception: Throwable?
+                ) {
+                    finishConnect(exception ?: IllegalStateException("MQTT connection failed"))
                 }
             })
-        } catch (e: MqttException) {
-            connecting = false
-            onError?.invoke(e)
+        } catch (e: Exception) {
+            finishConnect(e)
+        }
+    }
+
+    private fun finishConnect(error: Throwable?) {
+        val callbacks = synchronized(waiters) {
+            waiters.toList().also { waiters.clear() }
+        }
+
+        callbacks.forEach { callback ->
+            runCatching { callback(error) }
+                .onFailure { Log.e(TAG, "Connection callback failed", it) }
         }
     }
 
@@ -120,117 +187,97 @@ class MqttHelper private constructor(
         qos: Int = 1,
         retain: Boolean = false
     ): Boolean {
-        if (!client.isConnected) return false
+        if (!isConnected) return false
 
         return try {
-            val msg = MqttMessage(payload.toByteArray(Charsets.UTF_8)).apply {
-                this.qos = qos
-                isRetained = retain
-            }
-            client.publish(topic, msg)
+            val message = MqttMessage(payload.toByteArray(Charsets.UTF_8))
+            message.qos = qos
+            message.isRetained = retain
+            client.publish(topic, message)
             true
-        } catch (e: MqttException) {
-            Log.e(TAG, "publish failed: $topic", e)
+        } catch (e: Exception) {
+            Log.e(TAG, "Publish failed: $topic", e)
             false
         }
     }
 
     fun subscribe(topic: String, qos: Int = 1) {
-        subscribedTopics.add(topic to qos)
+        topics.add(topic to qos)
+        if (isConnected) subscribeNow(topic, qos)
+    }
 
-        if (!client.isConnected) return
-
+    private fun subscribeNow(topic: String, qos: Int) {
         try {
             client.subscribe(topic, qos, null, object : IMqttActionListener {
-                override fun onSuccess(asyncActionToken: IMqttToken?) {
-                    Log.d(TAG, "subscribed: $topic")
-                }
+                override fun onSuccess(asyncActionToken: IMqttToken?) = Unit
 
-                override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
-                    Log.e(TAG, "subscribe failed: $topic", exception)
+                override fun onFailure(
+                    asyncActionToken: IMqttToken?,
+                    exception: Throwable?
+                ) {
+                    Log.w(TAG, "Subscribe failed: $topic", exception)
                 }
             })
-        } catch (e: MqttException) {
-            Log.e(TAG, "subscribe exception", e)
+        } catch (e: Exception) {
+            Log.w(TAG, "Subscribe failed: $topic", e)
         }
     }
 
     fun disconnect() {
-        connecting = false
-        try {
-            if (client.isConnected) client.disconnect()
-        } catch (_: Exception) {
+        lastServerReply = 0L
+        serverOffline = false
+        if (isConnected) {
+            runCatching { client.disconnect() }
+                .onFailure { Log.w(TAG, "Disconnect failed", it) }
         }
     }
 
     companion object {
         private const val TAG = "MqttHelper"
 
+        const val SERVER_HELLO = "interfaceui/registry/hello/server"
+        const val SERVER_STATUS = "interfaceui/status/server"
+        const val FIRE = "alerts/fire_confirmed"
+
         @Volatile
-        private var _instance: MqttHelper? = null
+        var instance: MqttHelper? = null
+            private set
 
-        val instance: MqttHelper?
-            get() = _instance
-
+        @Synchronized
         fun init(
             context: Context,
             serverUri: String,
             clientId: String = "android-" + System.currentTimeMillis()
         ): MqttHelper {
-            require(serverUri.startsWith("tcp://")) {
-                "serverUri는 tcp:// 형식이어야 합니다. serverUri=$serverUri"
+            require(serverUri.startsWith("tcp://"))
+            return instance ?: MqttHelper(context, serverUri, clientId).also {
+                instance = it
             }
-
-            if (_instance == null) {
-                synchronized(this) {
-                    if (_instance == null) {
-                        _instance = MqttHelper(context.applicationContext, serverUri, clientId)
-                    }
-                }
-            }
-
-            return _instance!!
         }
 
+        @Synchronized
         fun switchServer(
             context: Context,
             serverUri: String,
             clientId: String = "android-" + System.currentTimeMillis()
         ): MqttHelper {
-            require(serverUri.startsWith("tcp://")) {
-                "serverUri는 tcp:// 형식이어야 합니다. serverUri=$serverUri"
+            require(serverUri.startsWith("tcp://"))
+
+            val old = instance
+            if (old?.currentServerUri == serverUri) return old
+
+            val next = MqttHelper(context, serverUri, clientId)
+            if (old != null) {
+                next.messageListener = old.messageListener
+                next.listeners.addAll(old.listeners)
+                next.topics.addAll(old.topics)
+                old.disconnect()
             }
 
-            synchronized(this) {
-                val old = _instance
-
-                if (old != null && old.currentServerUri == serverUri) {
-                    return old
-                }
-
-                val oldListeners = old?.snapshotListeners().orEmpty()
-                val oldMessageListener = old?.messageListener
-                val oldSubscriptions = old?.snapshotSubscriptions().orEmpty()
-
-                old?.disconnect()
-
-                val next = MqttHelper(context.applicationContext, serverUri, clientId)
-                next.messageListener = oldMessageListener
-
-                oldListeners.forEach { next.addMessageListener(it) }
-                oldSubscriptions.forEach { (topic, qos) ->
-                    next.subscribe(topic, qos)
-                }
-
-                _instance = next
-                return next
-            }
+            instance = next
+            return next
         }
 
-        /**
-         * 리스너를 자동으로 추가하지 않는 연결 함수.
-         * 메시지 수신이 필요한 화면은 직접 addMessageListener/removeMessageListener를 사용해야 함.
-         */
         fun connectOnly(
             context: Context,
             serverUri: String? = null,
@@ -238,25 +285,17 @@ class MqttHelper private constructor(
             onConnected: (Boolean) -> Unit = {},
             onError: ((Throwable) -> Unit)? = null
         ) {
-            val targetUri = serverUri ?: _instance?.currentServerUri
-
-            if (targetUri.isNullOrBlank()) {
-                val e = IllegalStateException("MQTT Broker URI가 없습니다. BrokerBootstrap.prepare() 또는 Wi-Fi 설정을 먼저 실행하세요.")
-                onError?.invoke(e)
+            val uri = serverUri ?: instance?.currentServerUri
+            if (uri.isNullOrBlank()) {
+                onError?.invoke(IllegalStateException("MQTT Broker URI가 없습니다."))
                 onConnected(false)
                 return
             }
 
-            val helper = when {
-                _instance == null -> init(context, targetUri, clientId)
-                _instance?.currentServerUri != targetUri -> switchServer(context, targetUri, clientId)
-                else -> _instance!!
-            }
-
-            helper.connect(
+            switchServer(context, uri, clientId).connect(
                 onConnected = { onConnected(true) },
-                onError = { e ->
-                    onError?.invoke(e)
+                onError = { error ->
+                    onError?.invoke(error)
                     onConnected(false)
                 }
             )
