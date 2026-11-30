@@ -1,242 +1,279 @@
 package com.example.interfaceui.ui1
 
-import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
-import android.widget.*
+import android.widget.ArrayAdapter
+import android.widget.SeekBar
+import android.widget.Spinner
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.graphics.drawable.DrawableCompat
 import androidx.core.widget.doOnTextChanged
 import com.example.interfaceui.MqttHelper
 import com.example.interfaceui.R
-import com.example.interfaceui.WifiSettingsActivity
 import com.example.interfaceui.alias.DeviceAlias
 import com.example.interfaceui.broker.BrokerBootstrap
 import com.example.interfaceui.data.DevicePrefs
 import com.example.interfaceui.util.setupToolbarBack
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.chip.Chip
-import com.google.android.material.chip.ChipGroup
 import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import org.json.JSONObject
 import yuku.ambilwarna.AmbilWarnaDialog
 import java.util.Locale
+import java.util.UUID
 
 class SettingActivity : AppCompatActivity() {
+    private data class Lamp(val id: String?, val label: String) {
+        override fun toString() = label
+    }
 
-    private lateinit var deviceSpinner: Spinner
-    private lateinit var btnPickColor: MaterialButton
-    private lateinit var btnApply: MaterialButton
-    private lateinit var etHex: TextInputEditText
-    private lateinit var sbBrightness: SeekBar
-    private lateinit var tvBrightnessLabel: View
-    private lateinit var previewSwatch: View
-    private lateinit var chipGroupPreset: ChipGroup
+    private data class Change(val id: String, val payload: String) {
+        var devices: List<String>? = null
+        val replies = mutableMapOf<String, String>()
+    }
 
-    private var currentColor: Int = Color.WHITE
-    private var currentBrightness: Int = 255
-    private var suppressHexWatcher = false
-
-    private enum class Source { HEX, PICKER, CHIP, RESTORE }
-
+    private val ui = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("setting_prefs", MODE_PRIVATE) }
+    private lateinit var lamps: Spinner
+    private lateinit var hex: TextInputEditText
+    private lateinit var hexInput: TextInputLayout
+    private lateinit var brightness: SeekBar
+    private lateinit var brightnessLabel: TextView
+    private lateinit var preview: View
+    private lateinit var status: TextView
+    private lateinit var apply: MaterialButton
+    private lateinit var inputs: List<View>
+    private var change: Change? = null
+    private var source: MqttHelper? = null
+    private var deadline: Runnable? = null
 
-    private data class DeviceOption(val id: String?, val label: String) {
-        override fun toString(): String = label
+    private val listener: (String, String) -> Unit = { topic, body ->
+        if (topic == RESULT_TOPIC) ui.post { receiveResult(body) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_setting)
+        setupToolbarBack(titleText = getString(R.string.mood_title))
 
-        setupToolbarBack()
+        lamps = findViewById(R.id.deviceSpinner)
+        hex = findViewById(R.id.tvHex)
+        hexInput = findViewById(R.id.moodHexInput)
+        brightness = findViewById(R.id.sbBrightness)
+        brightnessLabel = findViewById(R.id.tvBrightnessLabel)
+        preview = findViewById(R.id.colorPreview)
+        status = findViewById(R.id.moodResult)
+        apply = findViewById(R.id.btnApply)
 
-        deviceSpinner = findViewById(R.id.deviceSpinner)
-        btnPickColor = findViewById(R.id.btnPickColor)
-        btnApply = findViewById(R.id.btnApply)
-        etHex = findViewById(R.id.tvHex)
-        sbBrightness = findViewById(R.id.sbBrightness)
-        tvBrightnessLabel = findViewById(R.id.tvBrightnessLabel)
-        previewSwatch = findViewById(R.id.colorPreview)
-        chipGroupPreset = findViewById(R.id.chipGroupPreset)
-
-        populateDeviceSpinner()
-
-        currentColor = prefs.getInt("last_color", Color.WHITE)
-        currentBrightness = prefs.getInt("last_brightness", 255)
-        sbBrightness.progress = currentBrightness
-        setColor(currentColor, Source.RESTORE)
-
-        etHex.doOnTextChanged { text, _, _, _ ->
-            if (suppressHexWatcher) return@doOnTextChanged
-            val normalized = normalizeHex(text?.toString().orEmpty()) ?: return@doOnTextChanged
-            setColor(Color.parseColor("#$normalized"), Source.HEX)
+        val options = DeviceAlias.allowedIds()
+            .filter { it.startsWith("Neopixel_") }
+            .sorted()
+            .map { Lamp(it, DeviceAlias.resolve(this, it, it)) } +
+            Lamp(null, getString(R.string.mood_all_lamps))
+        lamps.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, options).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
+        val previous = prefs.getString("mood_target", null) ?: DevicePrefs.getSelected(this)
+        val index = options.indexOfFirst { (it.id ?: ALL) == previous }
+        lamps.setSelection(index.coerceAtLeast(0))
 
-        btnPickColor.setOnClickListener {
-            AmbilWarnaDialog(this, currentColor, object : AmbilWarnaDialog.OnAmbilWarnaListener {
-                override fun onCancel(dialog: AmbilWarnaDialog) {}
-                override fun onOk(dialog: AmbilWarnaDialog, color: Int) {
-                    setColor(color, Source.PICKER)
-                }
-            }).show()
+        setColor(prefs.getInt("last_color", Color.WHITE))
+        brightness.progress = (prefs.getInt("last_brightness", 255).coerceIn(0, 255) * 100 + 127) / 255
+        updatePreview()
+
+        hex.doOnTextChanged { _, _, _, _ ->
+            hexInput.error = null
+            updatePreview()
+            if (change == null) status.setText(R.string.mood_ready)
         }
-
-        for (i in 0 until chipGroupPreset.childCount) {
-            val chip = chipGroupPreset.getChildAt(i) as? Chip ?: continue
-            chip.setOnClickListener {
-                val hex = chip.text?.toString()?.trim()?.removePrefix("#")?.uppercase(Locale.US)
-                if (hex != null && hex.matches(Regex("[0-9A-F]{6}"))) {
-                    setColor(Color.parseColor("#$hex"), Source.CHIP)
-                }
+        brightness.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                updatePreview()
+                if (fromUser && change == null) status.setText(R.string.mood_ready)
             }
-        }
-
-        sbBrightness.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                currentBrightness = progress
-            }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                saveBrightness()
-            }
+            override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar?) = Unit
         })
 
-        btnApply.setOnClickListener {
-            val target = selectedTargetFromSpinner()
-            val ok = publishMood(currentColor, currentBrightness, target)
-
-            Toast.makeText(
-                this,
-                if (ok) "적용되었습니다." else "MQTT 연결이 되지 않았습니다.",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-
-        findViewById<MaterialButton>(R.id.btnWifiSettings)?.setOnClickListener {
-            startActivity(Intent(this, WifiSettingsActivity::class.java))
-        }
-    }
-
-    override fun onStart() {
-        super.onStart()
-
-        BrokerBootstrap.prepare(applicationContext) { result ->
-            runOnUiThread {
-                if (!result.connected) {
-                    Toast.makeText(
-                        this,
-                        result.errorMessage ?: "MQTT 연결 실패",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    return@runOnUiThread
-                }
-
-                MqttHelper.instance?.subscribe("devices/+/color/ack", qos = 1)
-                MqttHelper.instance?.subscribe("devices/+/set_mood/ack", qos = 1)
-            }
-        }
-    }
-
-    private fun populateDeviceSpinner() {
-        val ids = DevicePrefs.getDevices(this)
-            .filter { DeviceAlias.shouldShow(it) }
-
-        val options = mutableListOf(DeviceOption(null, "ALL"))
-        ids.forEach { id ->
-            options += DeviceOption(id, DeviceAlias.resolve(this, id, id))
-        }
-
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, options)
-        deviceSpinner.adapter = adapter
-
-        val selectedId = DevicePrefs.getSelected(this)
-        val idx = options.indexOfFirst { it.id == selectedId }
-        deviceSpinner.setSelection(if (idx >= 0) idx else 0)
-
-        deviceSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(
-                parent: AdapterView<*>?,
-                view: View?,
-                position: Int,
-                id: Long
-            ) {
-                val pick = options[position]
-                DevicePrefs.setSelected(this@SettingActivity, pick.id)
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
-    }
-
-    private fun setColor(color: Int, from: Source) {
-        currentColor = color
-
-        previewSwatch.background?.let { bg ->
-            DrawableCompat.setTint(DrawableCompat.wrap(bg).mutate(), color)
-        }
-
-        if (from != Source.HEX) {
-            val hex = String.format("#%06X", 0xFFFFFF and color)
-
-            if (!hex.equals(etHex.text?.toString(), ignoreCase = true)) {
-                suppressHexWatcher = true
-                etHex.setText(hex)
-                etHex.setSelection(hex.length)
-                suppressHexWatcher = false
-            }
-        }
-
-        saveColor()
-    }
-
-    private fun saveColor() {
-        prefs.edit().putInt("last_color", currentColor).apply()
-    }
-
-    private fun saveBrightness() {
-        prefs.edit().putInt("last_brightness", currentBrightness).apply()
-    }
-
-    private fun publishMood(colorInt: Int, brightness: Int, target: String? = null): Boolean {
-        val hex = String.format("#%06X", 0xFFFFFF and colorInt)
-
-        val map = mutableMapOf(
-            "command" to "set_mood",
-            "color" to hex,
-            "brightness" to brightness.coerceIn(0, 255)
+        val presets = mapOf(
+            R.id.chipWhite to "#FFFFFF", R.id.chipRed to "#FF0000",
+            R.id.chipGreen to "#00FF00", R.id.chipBlue to "#0000FF",
+            R.id.chipYellow to "#FFFF00", R.id.chipPurple to "#8000FF"
         )
-
-        target?.let { map["target"] = it }
-
-        val payload = JSONObject(map as Map<*, *>).toString()
-
-        return MqttHelper.instance?.publish(
-            topic = "interfaceui/commands/mood",
-            payload = payload,
-            qos = 1,
-            retain = false
-        ) ?: false
-    }
-
-    private fun selectedTargetFromSpinner(): String? {
-        val opt = deviceSpinner.selectedItem as? DeviceOption ?: return null
-        return opt.id
-    }
-
-    private fun normalizeHex(input: String): String? {
-        var s = input.trim().removePrefix("#").uppercase(Locale.US)
-
-        if (s.length == 3) {
-            s = "${s[0]}${s[0]}${s[1]}${s[1]}${s[2]}${s[2]}"
+        presets.forEach { (id, color) ->
+            findViewById<View>(id).setOnClickListener { setColor(Color.parseColor(color)) }
         }
+        val colorPicker = findViewById<View>(R.id.btnPickColor)
+        inputs = listOf(lamps, hex, brightness, colorPicker) + presets.keys.map { findViewById<View>(it) }
+        colorPicker.setOnClickListener {
+            val selected = colorCode()?.let { Color.parseColor(it) } ?: Color.WHITE
+            AmbilWarnaDialog(this, selected, object : AmbilWarnaDialog.OnAmbilWarnaListener {
+                override fun onCancel(dialog: AmbilWarnaDialog) = Unit
+                override fun onOk(dialog: AmbilWarnaDialog, color: Int) = setColor(color)
+            }).show()
+        }
+        apply.setOnClickListener { applyMood() }
+    }
 
-        if (s.length != 6) return null
-        if (!s.matches(Regex("[0-9A-F]{6}"))) return null
+    override fun onStop() {
+        clearRequest()
+        status.setText(R.string.mood_ready)
+        super.onStop()
+    }
 
-        return s
+    private fun setColor(color: Int) {
+        hex.setText(String.format(Locale.ROOT, "#%06X", color and 0xFFFFFF))
+    }
+
+    private fun colorCode(): String? {
+        val text = hex.text?.toString().orEmpty().trim().removePrefix("#").uppercase(Locale.ROOT)
+        val expanded = if (text.length == 3) text.map { "$it$it" }.joinToString("") else text
+        return expanded.takeIf { it.matches(Regex("[0-9A-F]{6}")) }?.let { "#$it" }
+    }
+
+    private fun brightnessByte() = (brightness.progress * 255 + 50) / 100
+
+    private fun updatePreview() {
+        brightnessLabel.text = getString(R.string.mood_brightness, brightness.progress)
+        val code = colorCode()
+        preview.setBackgroundColor(code?.let { Color.parseColor(it) } ?: Color.TRANSPARENT)
+        preview.visibility = if (code == null) View.INVISIBLE else View.VISIBLE
+        preview.alpha = brightness.progress / 100f
+    }
+
+    private fun applyMood() {
+        if (change != null) return
+        val selected = lamps.selectedItem as? Lamp ?: return
+        val color = colorCode()
+        if (color == null) {
+            hexInput.error = getString(R.string.mood_bad_color)
+            hex.requestFocus()
+            return
+        }
+        val level = brightnessByte()
+        prefs.edit().putInt("last_color", Color.parseColor(color))
+            .putInt("last_brightness", level).putString("mood_target", selected.id ?: ALL).apply()
+
+        val id = UUID.randomUUID().toString()
+        val payload = JSONObject().put("command", "set_mood").put("request_id", id)
+            .put("color", color).put("brightness", level)
+        selected.id?.let { payload.put("target", it) }
+        val request = Change(id, payload.toString())
+        change = request
+        apply.isEnabled = false
+        inputs.forEach { it.isEnabled = false }
+        status.setText(R.string.mood_wait_server)
+
+        deadline = Runnable { if (change === request) finishAtTimeout(request) }
+            .also { ui.postDelayed(it, 15_000L) }
+
+        val connected = MqttHelper.instance?.takeIf { it.isConnected }
+        if (connected != null) {
+            send(connected, request)
+        } else {
+            BrokerBootstrap.prepare(applicationContext) { result ->
+                ui.post {
+                    if (change !== request) return@post
+                    val helper = MqttHelper.instance?.takeIf { result.connected && it.isConnected }
+                    if (helper == null) finishWith(R.string.mood_disconnected)
+                    else send(helper, request)
+                }
+            }
+        }
+    }
+
+    private fun send(helper: MqttHelper, request: Change) {
+        source = helper
+        helper.addMessageListener(listener)
+        helper.subscribe(RESULT_TOPIC, qos = 1) { subscribed ->
+            ui.post {
+                if (change !== request) return@post
+                if (MqttHelper.instance !== helper || !helper.isConnected) {
+                    finishWith(R.string.mood_disconnected)
+                } else if (!subscribed) {
+                    finishWith(R.string.mood_subscription_failed)
+                } else if (!helper.publish(COMMAND_TOPIC, request.payload, qos = 1, retain = false)) {
+                    finishWith(R.string.mood_send_failed)
+                }
+            }
+        }
+    }
+
+    private fun receiveResult(body: String) {
+        val request = change ?: return
+        if (source !== MqttHelper.instance) return
+        val data = runCatching { JSONObject(body) }.getOrNull() ?: return
+        if (data.optString("request_id") != request.id) return
+
+        val result = data.optString("status")
+        val id = data.optString("device_id")
+        when {
+            result == "forwarding" -> {
+                val list = data.optJSONArray("devices") ?: return
+                request.devices = (0 until list.length()).map { list.optString(it) }
+                    .filter { it.isNotBlank() }.distinct()
+                status.setText(R.string.mood_wait_lamp)
+            }
+            id.isNotBlank() && result in DEVICE_RESULTS -> request.replies[id] = result
+            result == "blocked_fire" -> return finishWith(R.string.mood_fire)
+            result == "invalid_device" -> return finishWith(R.string.mood_bad_device)
+            result == "invalid_setting" -> return finishWith(R.string.mood_bad_setting)
+        }
+        val devices = request.devices ?: return
+        if (devices.isNotEmpty() && devices.all { request.replies.containsKey(it) }) {
+            finishDeviceResults(request, devices)
+        }
+    }
+
+    private fun finishAtTimeout(request: Change) {
+        val devices = request.devices
+        when {
+            devices != null && devices.isNotEmpty() -> finishDeviceResults(request, devices)
+            MqttHelper.instance?.isConnected != true -> finishWith(R.string.mood_disconnected)
+            else -> finishWith(R.string.mood_no_server_reply)
+        }
+    }
+
+    private fun finishDeviceResults(request: Change, devices: List<String>) {
+        val messages = devices.map { id ->
+            val name = DeviceAlias.resolve(this, id, id)
+            val message = when (request.replies[id]) {
+                "applied" -> R.string.mood_applied
+                "blocked_fire" -> R.string.mood_fire
+                "send_failed" -> R.string.mood_send_failed
+                "write_failed" -> R.string.mood_write_failed
+                "invalid_setting" -> R.string.mood_bad_setting
+                else -> R.string.mood_no_lamp_reply
+            }
+            getString(R.string.mood_device_result, name, getString(message))
+        }
+        status.text = messages.joinToString("\n")
+        clearRequest()
+    }
+
+    private fun finishWith(message: Int) {
+        status.setText(message)
+        clearRequest()
+    }
+
+    private fun clearRequest() {
+        deadline?.let { ui.removeCallbacks(it) }
+        deadline = null
+        source?.removeMessageListener(listener)
+        MqttHelper.instance?.removeMessageListener(listener)
+        source = null
+        change = null
+        apply.isEnabled = true
+        inputs.forEach { it.isEnabled = true }
+    }
+
+    companion object {
+        private const val ALL = "all"
+        private const val COMMAND_TOPIC = "interfaceui/commands/mood"
+        private const val RESULT_TOPIC = "interfaceui/commands/mood/result"
+        private val DEVICE_RESULTS = setOf("applied", "blocked_fire", "send_failed", "write_failed", "invalid_setting")
     }
 }
