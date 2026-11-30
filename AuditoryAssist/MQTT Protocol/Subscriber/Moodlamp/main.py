@@ -1,4 +1,3 @@
-
 import gc
 import os
 import socket
@@ -111,6 +110,7 @@ client = None
 wdt = None
 
 _effect_generation = 0
+_fire_effect_active = False
 recovery_fail_count = 0
 publish_success_count = 0
 publish_fail_count = 0
@@ -784,23 +784,77 @@ def handle_named_blink(cmd):
         restore_mood()
 
 def handle_red_blink(duration_ms=10000):
+    global _fire_effect_active
+
     token = new_effect_token()
-    red_color = apply_brightness(NAMED_COLORS["red"], mood_brightness)
+    was_active = _fire_effect_active
+    _fire_effect_active = True
+    red_color = NAMED_COLORS["red"]
     base_color = apply_brightness(mood_rgb, mood_brightness)
-    end = time.ticks_add(time.ticks_ms(), duration_ms)
-    on = False
-    while time.ticks_diff(end, time.ticks_ms()) > 0 and is_current_effect(token):
-        set_all(red_color if on else base_color)
-        on = not on
-        sleep_with_token(0.25, token)
-    if is_current_effect(token):
-        restore_mood()
+    if base_color[0] >= 200 and base_color[1] <= 30 and base_color[2] <= 30:
+        base_color = (0, 0, 0)
+
+    try:
+        end = time.ticks_add(time.ticks_ms(), duration_ms)
+        on = True
+        while time.ticks_diff(end, time.ticks_ms()) > 0 and is_current_effect(token):
+            set_all(red_color if on else base_color)
+            on = not on
+            sleep_with_token(0.25, token)
+        if is_current_effect(token):
+            restore_mood()
+    finally:
+        _fire_effect_active = was_active
+
+
+def apply_mood_command(data):
+    global mood_rgb, mood_brightness
+
+    request_id = data.get("request_id")
+
+    def reply(status):
+        if isinstance(request_id, str) and len(request_id) == 36:
+            # 콜백 안에서 PUBACK을 기다리지 않도록 기존 QoS 0 발행 함수를 사용한다.
+            safe_publish("interfaceui/commands/mood/result", {
+                "request_id": request_id,
+                "device_id": DEVICE_ID,
+                "status": status,
+            })
+
+    if _fire_effect_active:
+        reply("blocked_fire")
+        return
+
+    try:
+        color = (data.get("color") or "#FFFFFF").strip()
+        hex_value = color.lstrip("#")
+        if len(hex_value) != 6 or any(char not in "0123456789abcdefABCDEF" for char in hex_value):
+            raise ValueError("bad color")
+        rgb = hex_to_rgb(color)
+        brightness = int(data.get("brightness", DEFAULT_BRIGHTNESS))
+        if not 0 <= brightness <= 255:
+            raise ValueError("bad brightness")
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        reply("invalid_setting")
+        return
+
+    new_effect_token()
+    try:
+        set_all(apply_brightness(rgb, brightness))
+    except Exception as exc:
+        log("error", "mood write failed", error=str(exc))
+        reply("write_failed")
+        return
+
+    mood_rgb = rgb
+    mood_brightness = brightness
+    reply("applied")
 
 # =========================================================
 # Message handling
 # =========================================================
 def handle_message(topic_bytes, message_bytes):
-    global mood_rgb, mood_brightness, last_command_ms
+    global last_command_ms
 
     topic = topic_bytes.decode() if isinstance(topic_bytes, bytes) else str(topic_bytes)
     raw = message_bytes.decode() if isinstance(message_bytes, bytes) else str(message_bytes)
@@ -836,10 +890,7 @@ def handle_message(topic_bytes, message_bytes):
             data["duration_ms"] = 5000
 
         if cmd == "set_mood":
-            new_effect_token()
-            mood_rgb = hex_to_rgb((data.get("color") or "#FFFFFF").strip())
-            mood_brightness = clamp(int(data.get("brightness", DEFAULT_BRIGHTNESS)), 0, 255)
-            restore_mood()
+            apply_mood_command(data)
             return
 
         if cmd == "hex_flash":
@@ -851,7 +902,7 @@ def handle_message(topic_bytes, message_bytes):
             return
 
         if cmd in ("fire_confirmed", "red_blink"):
-            handle_red_blink(10000)
+            handle_red_blink(int(data.get("duration_ms", 10000)))
             return
 
         if cmd in ("off", "black"):
