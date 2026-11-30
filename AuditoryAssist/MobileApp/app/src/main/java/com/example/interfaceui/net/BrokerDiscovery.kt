@@ -65,7 +65,8 @@ object BrokerDiscovery {
                     socket.receive(resp)
 
                     val body = String(resp.data, 0, resp.length, Charsets.UTF_8)
-                    val broker = parseResponse(body, resp.address.hostAddress) ?: continue
+                    val responderIp = resp.address?.hostAddress ?: continue
+                    val broker = parseResponse(body, responderIp) ?: continue
                     results[broker.serverUri] = broker
                 } catch (_: Exception) {
                     // receive timeout, malformed packet 등은 무시하고 timeout까지 계속 수신
