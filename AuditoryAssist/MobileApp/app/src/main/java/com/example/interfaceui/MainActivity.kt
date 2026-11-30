@@ -1,21 +1,29 @@
 package com.example.interfaceui
 
 import android.Manifest
-import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.InputType
+import android.util.Log
+import android.view.View
+import android.widget.EditText
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import com.example.interfaceui.broker.BrokerBootstrap
-import com.example.interfaceui.net.CameraRegistryStore
 import com.example.interfaceui.service.LocalMqttAlertService
 import com.example.interfaceui.service.PushAlertService
 import com.example.interfaceui.ui1.CheckActivity
@@ -25,36 +33,25 @@ import com.example.interfaceui.ui1.LogActivity
 import com.example.interfaceui.ui1.NotificationActivity
 import com.example.interfaceui.ui1.SettingActivity
 import com.example.interfaceui.ui1.SituationStatusActivity
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import android.text.InputType
-import android.widget.EditText
-import android.widget.Toast
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
 class MainActivity : AppCompatActivity() {
-    private lateinit var tvMqttStatus: TextView
-    private lateinit var tvBrokerUri: TextView
-    private lateinit var tvAlertMode: TextView
-    private lateinit var tvLastReceived: TextView
+    private val handler = Handler(Looper.getMainLooper())
 
-    private var isScreenActive = false
-    private var lastConnectedUri: String? = null
+    private var attached: MqttHelper? = null
+    private var waitingSince = 0L
+    private var nextProbe = 0L
+    private var nextSearch = 0L
+    private var searching = false
+    private var sawConnection = false
 
-    private val mainMqttListener: (String, String) -> Unit = listener@{ topic, payload ->
-        // AI 카메라가 MQTT registry/status로 video_url을 publish하면 앱 foreground에서도 저장한다.
-        CameraRegistryStore.handleMqttMessage(applicationContext, topic, payload)
+    private lateinit var status: TextView
 
-        if (!isScreenActive) return@listener
-        if (!shouldUpdateLastReceived(topic)) return@listener
-
-        runOnUiThread {
-            if (isScreenActive) {
-                tvLastReceived.text = "마지막 수신: ${nowText()}"
-            }
-        }
+    private val askPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        updatePermission()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,280 +59,214 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
 
-        val root = findViewById<android.view.View>(R.id.root)
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.statusBars())
-            v.updatePadding(top = sysBars.top)
+        status = findViewById(R.id.homeStatus)
+
+        ViewCompat.setOnApplyWindowInsetsListener(
+            findViewById<View>(R.id.root)
+        ) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout()
+            )
+            view.updatePadding(
+                left = bars.left,
+                top = bars.top,
+                right = bars.right,
+                bottom = bars.bottom
+            )
             insets
         }
 
-        tvMqttStatus = findViewById(R.id.tvMqttStatus)
-        tvBrokerUri = findViewById(R.id.tvBrokerUri)
-        tvAlertMode = findViewById(R.id.tvAlertMode)
-        tvLastReceived = findViewById(R.id.tvLastReceived)
+        openScreen(R.id.btnMoveNotification, NotificationActivity::class.java)
+        openScreen(R.id.homeFire, NotificationActivity::class.java)
+        openScreen(R.id.btnMoveCamera, LiveVideoActivity::class.java)
+        openScreen(R.id.btnMoveCheck, CheckActivity::class.java)
+        openScreen(R.id.btnMoveSetting, SettingActivity::class.java)
 
-        bindDeveloperModeToolbar()
-        bindMenuButtons()
-        requestPostNotificationIfNeeded()
-        showInitialStatus()
-        connectAndStartServices()
+        findViewById<View>(R.id.homeSettings).setOnClickListener {
+            openNotificationSettings()
+        }
+
+        findViewById<MaterialToolbar>(R.id.toolbar).setOnMenuItemClickListener {
+            if (it.itemId == R.id.menuDeveloperMode) {
+                showAdminLogin()
+                true
+            } else {
+                false
+            }
+        }
+
+        if (savedInstanceState == null &&
+            Build.VERSION.SDK_INT >= 33 &&
+            !NotificationManagerCompat.from(this).areNotificationsEnabled()
+        ) {
+            askPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     override fun onStart() {
         super.onStart()
-        isScreenActive = true
+        waitingSince = SystemClock.elapsedRealtime()
+        nextSearch = waitingSince + 30_000L
 
-        MqttHelper.instance?.let { helper ->
-            helper.removeMessageListener(mainMqttListener)
-            helper.addMessageListener(mainMqttListener)
-            subscribeHomeTopics(helper)
-        }
+        // 이 서비스가 브로커 탐색, 센서 구독, 로컬 알림, 카메라 URL 수신을 담당한다.
+        LocalMqttAlertService.start(applicationContext)
+        handler.post(tick)
+    }
 
-        refreshStatusCardFromCurrentState()
+    override fun onResume() {
+        super.onResume()
+        updatePermission()
     }
 
     override fun onStop() {
-        isScreenActive = false
-        MqttHelper.instance?.removeMessageListener(mainMqttListener)
+        handler.removeCallbacks(tick)
+        attached = null
         super.onStop()
     }
 
-    private fun bindMenuButtons() {
-        findViewById<android.view.View>(R.id.btnMoveSituationStatus).setOnClickListener {
-            startActivity(Intent(this, SituationStatusActivity::class.java))
-        }
-
-        findViewById<android.view.View>(R.id.btnMoveCheck).setOnClickListener {
-            startActivity(Intent(this, CheckActivity::class.java))
-        }
-
-        findViewById<android.view.View>(R.id.btnMoveLog).setOnClickListener {
-            startActivity(Intent(this, LogActivity::class.java))
-        }
-
-        findViewById<android.view.View>(R.id.btnMoveSetting).setOnClickListener {
-            startActivity(Intent(this, SettingActivity::class.java))
-        }
-
-        findViewById<android.view.View>(R.id.btnMoveCamera).setOnClickListener {
-            startActivity(Intent(this, LiveVideoActivity::class.java))
-        }
-
-        findViewById<android.view.View>(R.id.btnMoveDevice).setOnClickListener {
-            startActivity(Intent(this, DeviceSelectActivity::class.java))
-        }
-
-        findViewById<android.view.View>(R.id.btnMoveNotification).setOnClickListener {
-            startActivity(Intent(this, NotificationActivity::class.java))
-        }
-
-        findViewById<android.view.View>(R.id.btnMoveWifiSettings).setOnClickListener {
-            startActivity(Intent(this, WifiSettingsActivity::class.java))
+    private val tick = object : Runnable {
+        override fun run() {
+            render(SystemClock.elapsedRealtime())
+            handler.postDelayed(this, 1_000L)
         }
     }
 
-    private fun bindDeveloperModeToolbar() {
-        val toolbar = findViewById<MaterialToolbar>(R.id.toolbar)
+    private fun render(now: Long) {
+        val helper = MqttHelper.instance
+        val connected = helper?.isConnected == true
 
-        toolbar.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                R.id.menuDeveloperMode -> {
-                    showDeveloperPasswordDialog()
-                    true
-                }
-                else -> false
+        if (helper != null && connected && attached !== helper) {
+            attached = helper
+            waitingSince = now
+            nextProbe = now
+            sawConnection = true
+
+            helper.subscribe(MqttHelper.SERVER_STATUS)
+            helper.subscribe("interfaceui/registry/hello/#")
+            helper.subscribe("alerts/#")
+
+            runCatching {
+                PushAlertService.ensureTokenRegistered(applicationContext)
+            }.onFailure {
+                Log.w("Home", "FCM token unavailable", it)
             }
         }
-    }
 
-    private fun showDeveloperPasswordDialog() {
-        val passwordInput = EditText(this).apply {
-            hint = "비밀번호 입력"
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            setSingleLine(true)
-            setPadding(48, 24, 48, 24)
-        }
+        if (!connected) {
+            if (attached != null) nextSearch = now + 30_000L
+            attached = null
 
-        MaterialAlertDialogBuilder(this)
-            .setTitle("개발자 모드")
-            .setMessage("개발자 모드 비밀번호를 입력하세요.")
-            .setView(passwordInput)
-            .setNegativeButton("취소", null)
-            .setPositiveButton("확인") { _, _ ->
-                val password = passwordInput.text.toString().trim()
-
-                if (password == DEVELOPER_MODE_PASSWORD) {
-                    showDeveloperModeMenu()
-                } else {
-                    Toast.makeText(this, "비밀번호가 올바르지 않습니다.", Toast.LENGTH_SHORT).show()
+            // 서버 주소가 바뀐 경우 기존 주소 재접속만 반복하지 않도록 다시 탐색한다.
+            if (!searching && now >= nextSearch) {
+                nextSearch = now + 30_000L
+                searching = true
+                BrokerBootstrap.prepare(applicationContext) {
+                    runOnUiThread { searching = false }
                 }
             }
-            .show()
+        }
+
+        val last = helper?.lastServerReply ?: 0L
+        val fresh = connected && last > 0L && now - last <= 90_000L
+
+        if (helper != null && connected && !fresh && now >= nextProbe) {
+            helper.publish(
+                topic = "interfaceui/registry/request",
+                payload = """{"request":"hello","source":"android_main"}"""
+            )
+            nextProbe = now + 15_000L
+        }
+
+        val label = when {
+            fresh -> R.string.home_online
+            connected && helper?.serverOffline == true -> R.string.home_silent
+            !connected && sawConnection -> R.string.home_disconnected
+            now - waitingSince < 10_000L -> R.string.home_checking
+            connected -> R.string.home_silent
+            else -> R.string.home_disconnected
+        }
+
+        val text = getString(label)
+        if (status.text.toString() != text) status.text = text
+
+        findViewById<View>(R.id.homeHint).isVisible =
+            label == R.string.home_disconnected
+
+        findViewById<View>(R.id.homeFire).isVisible =
+            (helper?.recentFireUntil ?: 0L) > now
     }
 
-    private fun showDeveloperModeMenu() {
-        val menuItems = arrayOf(
-            "기기 로그",
-            "MQTT / Wi-Fi 설정",
-            "기기 등록 및 삭제",
-            "상태 확인"
+    private fun updatePermission() {
+        val blocked = !NotificationManagerCompat.from(this).areNotificationsEnabled()
+        findViewById<View>(R.id.homePermission).isVisible = blocked
+        findViewById<View>(R.id.homeSettings).isVisible = blocked
+    }
+
+    private fun openNotificationSettings() {
+        val details = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
         )
 
-        MaterialAlertDialogBuilder(this)
-            .setTitle("개발자 모드")
-            .setItems(menuItems) { _, which ->
-                when (which) {
-                    0 -> startActivity(Intent(this, LogActivity::class.java))
-                    1 -> startActivity(Intent(this, WifiSettingsActivity::class.java))
-                    2 -> startActivity(Intent(this, DeviceSelectActivity::class.java))
-                    3 -> startActivity(Intent(this, SituationStatusActivity::class.java))
-                }
-            }
-            .setNegativeButton("닫기", null)
-            .show()
-    }
-
-
-    private fun showInitialStatus() {
-        tvMqttStatus.text = "MQTT 상태: 연결 준비 중"
-        tvBrokerUri.text = "브로커: 확인 중..."
-        tvAlertMode.text = "알림 방식: 확인 중..."
-        tvLastReceived.text = "마지막 수신: 없음"
-    }
-
-    private fun connectAndStartServices() {
-        tvMqttStatus.text = "MQTT 상태: 연결 중..."
-        tvBrokerUri.text = "브로커: 검색 중..."
-        tvAlertMode.text = "알림 방식: 확인 중..."
-
-        BrokerBootstrap.prepare(applicationContext) { result ->
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-
-                if (result.connected) {
-                    lastConnectedUri = result.uri
-
-                    tvMqttStatus.text = if (result.discovered) {
-                        "MQTT 상태: 연결됨 / 자동 검색"
-                    } else {
-                        "MQTT 상태: 연결됨 / 저장된 브로커"
-                    }
-
-                    tvBrokerUri.text = "브로커: ${result.uri ?: "알 수 없음"}"
-                    tvAlertMode.text = buildAlertModeText()
-
-                    val helper = MqttHelper.instance
-                    if (helper != null) {
-                        helper.removeMessageListener(mainMqttListener)
-                        helper.addMessageListener(mainMqttListener)
-                        subscribeHomeTopics(helper)
-                        requestRegistryHello(helper)
-                    }
-
-                    PushAlertService.ensureTokenRegistered(applicationContext)
-                    LocalMqttAlertService.start(applicationContext)
-                } else {
-                    lastConnectedUri = null
-                    tvMqttStatus.text = "MQTT 상태: 연결 실패"
-                    tvBrokerUri.text = "브로커: 없음"
-                    tvAlertMode.text = if (isInternetAvailable()) {
-                        "알림 방식: MQTT 설정 필요 / Firebase 대기"
-                    } else {
-                        "알림 방식: 로컬 MQTT 설정 필요 / 인터넷 없음"
-                    }
-                }
-            }
-        }
-    }
-
-    private fun refreshStatusCardFromCurrentState() {
-        val uri = lastConnectedUri ?: MqttHelper.instance?.currentServerUri
-
-        if (!uri.isNullOrBlank()) {
-            tvBrokerUri.text = "브로커: $uri"
-            if (!tvMqttStatus.text.contains("연결됨")) {
-                tvMqttStatus.text = "MQTT 상태: 연결 정보 있음"
-            }
-            tvAlertMode.text = buildAlertModeText()
-        }
-    }
-
-    private fun subscribeHomeTopics(helper: MqttHelper) {
-        listOf(
-            "alerts/#",
-            "interfaceui/status/server",
-            "interfaceui/registry/hello/#",
-            "interfaceui/status/publisher/AI_D_fire",
-            "shz/sensor",
-            "mq7/sensor",
-            "gas/sensor",
-            "AI_fire_alert",
-            "water_level/sensor",
-            "doorbell/sensor"
-        ).forEach { topic ->
-            helper.subscribe(topic, qos = 1)
-        }
-    }
-
-    private fun requestRegistryHello(helper: MqttHelper) {
-        val payload = org.json.JSONObject()
-            .put("request", "hello")
-            .put("source", "android_main")
-            .put("ts_ms", System.currentTimeMillis())
-            .toString()
-
-        helper.publish(
-            topic = "interfaceui/registry/request",
-            payload = payload,
-            qos = 1,
-            retain = false
-        )
-    }
-
-    private fun shouldUpdateLastReceived(topic: String): Boolean {
-        return topic.startsWith("alerts/") ||
-                topic.startsWith("interfaceui/registry/hello/") ||
-                topic == "interfaceui/status/server" ||
-                topic == "interfaceui/status/publisher/AI_D_fire" ||
-                topic == "shz/sensor" ||
-                topic == "mq7/sensor" ||
-                topic == "gas/sensor" ||
-                topic == "AI_fire_alert" ||
-                topic == "water_level/sensor" ||
-                topic == "doorbell/sensor"
-    }
-
-    private fun buildAlertModeText(): String {
-        return if (isInternetAvailable()) {
-            "알림 방식: 로컬 MQTT + Firebase"
+        val intent = if (Build.VERSION.SDK_INT >= 26) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
         } else {
-            "알림 방식: 로컬 MQTT / Firebase 대기"
+            details
+        }
+
+        startActivity(
+            if (intent.resolveActivity(packageManager) != null) intent else details
+        )
+    }
+
+    private fun openScreen(id: Int, screen: Class<*>) {
+        findViewById<View>(id).setOnClickListener {
+            startActivity(Intent(this, screen))
         }
     }
 
-    private fun requestPostNotificationIfNeeded() {
-        if (Build.VERSION.SDK_INT >= 33) {
-            val enabled = NotificationManagerCompat.from(this).areNotificationsEnabled()
-            if (!enabled) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+    private fun showAdminLogin() {
+        val input = EditText(this).apply {
+            setHint(R.string.home_password)
+            inputType =
+                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.home_admin)
+            .setView(input)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                if (input.text.toString().trim() == "1234") {
+                    showAdminMenu()
+                } else {
+                    Toast.makeText(
+                        this,
+                        R.string.home_wrong_password,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
-        }
+            .show()
     }
 
-    private fun isInternetAvailable(): Boolean {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = cm.activeNetwork ?: return false
-        val capabilities = cm.getNetworkCapabilities(network) ?: return false
+    private fun showAdminMenu() {
+        val screens = listOf(
+            LogActivity::class.java,
+            WifiSettingsActivity::class.java,
+            DeviceSelectActivity::class.java,
+            SituationStatusActivity::class.java
+        )
 
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-    }
-
-    private fun nowText(): String {
-        return SimpleDateFormat("HH:mm:ss", Locale.KOREA).format(Date())
-    }
-
-    companion object {
-        private const val DEVELOPER_MODE_PASSWORD = "1234"
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.home_admin)
+            .setItems(R.array.home_admin_menu) { _, index ->
+                startActivity(Intent(this, screens[index]))
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 }
