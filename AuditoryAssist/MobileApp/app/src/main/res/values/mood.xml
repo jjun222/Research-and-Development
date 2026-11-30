@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mood_title">무드등 색상·밝기</string>
+    <string name="mood_lamp_label">무드등 선택</string>
+    <string name="mood_all_lamps">모든 무드등</string>
+    <string name="mood_color_label">색상 고르기</string>
+    <string name="mood_custom_color">다른 색상 고르기</string>
+    <string name="mood_hex_label">색상 코드 (선택)</string>
+    <string name="mood_brightness">밝기 %1$d%%</string>
+    <string name="mood_apply">무드등에 적용</string>
+    <string name="mood_white">흰색</string>
+    <string name="mood_red">빨강</string>
+    <string name="mood_green">초록</string>
+    <string name="mood_blue">파랑</string>
+    <string name="mood_yellow">노랑</string>
+    <string name="mood_purple">보라</string>
+    <string name="mood_ready">색상과 밝기를 선택한 뒤 적용하세요.</string>
+    <string name="mood_wait_server">중앙 서버 응답을 기다리는 중…</string>
+    <string name="mood_wait_lamp">무드등이 적용했는지 확인하는 중…</string>
+    <string name="mood_bad_color">색상 코드를 확인해 주세요. 예: #3366FF</string>
+    <string name="mood_disconnected">중앙 서버에 연결할 수 없어요. 집의 Wi-Fi를 확인해 주세요.</string>
+    <string name="mood_subscription_failed">적용 결과를 받을 수 없어요. 잠시 후 다시 시도해 주세요.</string>
+    <string name="mood_no_server_reply">중앙 서버가 설정 요청에 응답하지 않았어요.</string>
+    <string name="mood_bad_device">중앙 서버에 등록된 무드등을 선택해 주세요.</string>
+    <string name="mood_fire">화재 경보가 끝난 뒤 다시 시도해 주세요.</string>
+    <string name="mood_bad_setting">무드등 설정값을 확인해 주세요.</string>
+    <string name="mood_send_failed">설정 요청을 보내지 못했어요.</string>
+    <string name="mood_write_failed">무드등에서 설정 적용에 실패했어요.</string>
+    <string name="mood_no_lamp_reply">적용 확인을 받지 못했어요. 전원과 연결을 확인해 주세요.</string>
+    <string name="mood_applied">적용 완료</string>
+    <string name="mood_device_result">%1$s · %2$s</string>
+
+    <style name="MoodPreset" parent="Widget.Material3.Chip.Assist">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">16sp</item>
+        <item name="chipMinTouchTargetSize">48dp</item>
+        <item name="ensureMinTouchTargetSize">true</item>
+    </style>
+</resources>
