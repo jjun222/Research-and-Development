@@ -1,5 +1,6 @@
 # MQTT_decision_server.py
 import json, time, socket, datetime, os
+import re
 from collections import defaultdict, deque
 import paho.mqtt.client as mqtt
 import threading
@@ -615,57 +616,60 @@ def all_True_publisher(client, context):
 
 
 def forward_mood_to_neopixel(client, raw: dict, context):
+    if not isinstance(raw, dict) or raw.get("command") != "set_mood":
+        return
+
+    result_topic = "interfaceui/commands/mood/result"
+    request_id = raw.get("request_id")
+    if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", request_id):
+        request_id = None
+
+    def reply(status, **fields):
+        if request_id is not None:
+            payload = {"request_id": request_id, "status": status, **fields}
+            client.publish(result_topic, json.dumps(payload), qos=1, retain=False)
+
+    if is_fire_alert_active(context):
+        reply("blocked_fire")
+        return
+
+    color = raw.get("color", "#FFFFFF")
+    if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+        reply("invalid_setting")
+        return
     try:
-        if raw.get("command") != "set_mood":
-            return
-
-        # 화재 경고 중에는 앱에서 보낸 일반 무드등 색상 변경도 차단
-        # 단, payload에 "force": true가 있으면 강제 허용
-        if is_fire_alert_active(context) and not bool(raw.get("force", False)):
-            print("🔕 fire_alert active → 앱 무드등 색상 변경 차단")
-
-            log_publish(
-                client,
-                typ="server",
-                id_="server",
-                level="warning",
-                msg="mood command blocked during fire alert",
-                source="app",
-            )
-            return
-
-        hex_color = str(raw.get("color", "#FFFFFF")).strip().upper()
-
-        if not (hex_color.startswith("#") and len(hex_color) == 7):
-            return
-
         brightness = int(raw.get("brightness", 255))
+    except (TypeError, ValueError, OverflowError):
+        reply("invalid_setting")
+        return
+    if not 0 <= brightness <= 255:
+        reply("invalid_setting")
+        return
 
-        if not (0 <= brightness <= 255):
-            return
+    devices = context.get("devices") or ["Neopixel_1"]
+    target = raw.get("target")
+    if target is not None and target not in devices:
+        reply("invalid_device")
+        return
+    targets = [target] if target is not None else devices
+    reply("forwarding", devices=targets)
 
-        target = raw.get("target")
-        targets = [target] if target else (context.get("devices") or ["Neopixel_1"])
-
-        for dev in targets:
-            payload = {
-                "command": "set_mood",
-                "color": hex_color,
-                "brightness": brightness,
-                "issuer": "decision_server",
-                "device_id": dev,
-                "ts_ms": _now_ts_ms(),
-            }
-
-            client.publish(
-                f"neopixel/{dev}",
-                json.dumps(payload),
-                qos=1,
-                retain=False,
-            )
-
-    except Exception as e:
-        print("❌ forward error:", e)
+    for device_id in targets:
+        payload = {
+            "command": "set_mood",
+            "color": color.upper(),
+            "brightness": brightness,
+            "issuer": "decision_server",
+            "device_id": device_id,
+            "ts_ms": _now_ts_ms(),
+        }
+        if request_id is not None:
+            payload["request_id"] = request_id
+        delivery = client.publish(
+            f"neopixel/{device_id}", json.dumps(payload), qos=1, retain=False
+        )
+        if delivery.rc != mqtt.MQTT_ERR_SUCCESS:
+            reply("send_failed", device_id=device_id)
 
 
 def handle_history_request(client, payload: dict):
@@ -908,6 +912,7 @@ def loop():
                 now = time.time()
 
                 if now - last_hello >= 60:
+                    publish_server_status(client, True)
                     publish_server_hello(client)
                     last_hello = now
 
