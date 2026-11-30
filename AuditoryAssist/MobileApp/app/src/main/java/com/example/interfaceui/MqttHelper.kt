@@ -201,25 +201,31 @@ class MqttHelper private constructor(
         }
     }
 
-    fun subscribe(topic: String, qos: Int = 1) {
+    fun subscribe(topic: String, qos: Int = 1, onResult: ((Boolean) -> Unit)? = null) {
         topics.add(topic to qos)
-        if (isConnected) subscribeNow(topic, qos)
+        if (isConnected) subscribeNow(topic, qos, onResult)
+        else onResult?.invoke(false)
     }
 
-    private fun subscribeNow(topic: String, qos: Int) {
+    private fun subscribeNow(topic: String, qos: Int, onResult: ((Boolean) -> Unit)? = null) {
         try {
             client.subscribe(topic, qos, null, object : IMqttActionListener {
-                override fun onSuccess(asyncActionToken: IMqttToken?) = Unit
+                override fun onSuccess(asyncActionToken: IMqttToken?) {
+                    if (onResult == null) return
+                    val granted = runCatching {
+                        asyncActionToken?.grantedQos?.firstOrNull()
+                    }.getOrNull()
+                    onResult(granted == null || granted in 0..2)
+                }
 
-                override fun onFailure(
-                    asyncActionToken: IMqttToken?,
-                    exception: Throwable?
-                ) {
+                override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
                     Log.w(TAG, "Subscribe failed: $topic", exception)
+                    onResult?.invoke(false)
                 }
             })
         } catch (e: Exception) {
             Log.w(TAG, "Subscribe failed: $topic", e)
+            onResult?.invoke(false)
         }
     }
 
