@@ -23,7 +23,7 @@ import org.json.JSONObject
 
 class CheckActivity : AppCompatActivity() {
 
-    private val TTL_DEVICE_SEC = 45L
+    private val TTL_DEVICE_SEC = 90L
     private val TTL_SERVER_SEC = 180L
 
     private lateinit var recycler: RecyclerView
