@@ -163,14 +163,7 @@ def handle_gas(payload, client, context):
 def handle_fire(payload, client, context):
     sid = payload["sensor_id"]
 
-    /*
-    AI 불 감지 카메라는 더 이상 all-True 조합용 상태값에 넣지 않는다.
-    실제 화재 경고 출력은 MQTT_decision_server.py에서 publish_fire_alert()로 직접 처리한다.
-
-    이유:
-    - AI 감지 단독으로 무드등 빨간 점멸 + 진동 + 경광등을 실행해야 함
-    - 불꽃/CO/가스 3개 all-True 조건과 분리해야 함
-    */
+    # AI 단독 화재 확정은 MQTT_decision_server.py에서 처리한다.
 
     print(f"🔥 AI 화재 감지: {sid}")
     alert_message("AI 불 감지", "실시간 카메라에서 불이 감지 되었습니다.")
