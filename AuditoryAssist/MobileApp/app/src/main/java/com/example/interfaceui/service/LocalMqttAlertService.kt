@@ -160,7 +160,8 @@ class LocalMqttAlertService : Service() {
 
         showSystemNotification(
             title = "MQTT 연결 실패",
-            body = errorMessage ?: "로컬 알림 서비스가 MQTT Broker 연결을 재시도 중입니다."
+            body = errorMessage ?: "로컬 알림 서비스가 MQTT Broker 연결을 재시도 중입니다.",
+            type = "system"
         )
     }
 
