@@ -4,6 +4,7 @@ import re
 from collections import defaultdict, deque
 import paho.mqtt.client as mqtt
 import threading
+from uuid import uuid4
 
 from handler_registry import HANDLER_NAME_MAP
 import handlers
@@ -518,13 +519,14 @@ def publish_fire_alert(
     )
 
     alert_payload = {
+        "event_id": str(uuid4()),
         "type": "fire_confirmed",
         "level": "critical",
         "command": "fire_confirmed",
         "source": source,
         "sensor_id": sensor_id,
         "title": "화재 감지",
-        "body": "화재 위험 조건이 충족되어 무드등, 진동장치, 경광등을 동작합니다.",
+        "body": "화재 위험이 감지되었습니다. 즉시 대피하세요.",
         "duration_ms": duration_ms,
         "ts_ms": ts_ms,
     }
@@ -546,7 +548,10 @@ def publish_fire_alert(
         sensor_id=sensor_id,
         source=source,
         duration_ms=duration_ms,
+        event_id=alert_payload["event_id"],
     )
+
+    handlers.alert_message(alert_payload["title"], alert_payload["body"], fire_data=alert_payload)
 
 
 def all_True_publisher(client, context):
