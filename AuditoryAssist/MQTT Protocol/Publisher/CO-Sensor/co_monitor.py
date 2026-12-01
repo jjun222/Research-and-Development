@@ -7,6 +7,7 @@ import co_mqtt as mqtt
 import co_wifi as wifi
 
 
+ADC_LOG_INTERVAL_MS = 1_000
 recovery_fail_count = 0
 
 
@@ -40,7 +41,7 @@ def run_loop():
     t_led = time.ticks_ms()
     t_last_report = time.ticks_ms()
     t_last_warmup_log = time.ticks_ms()
-    t_last_fault_log = time.ticks_ms()
+    t_last_adc_log = time.ticks_add(boot_ms, -ADC_LOG_INTERVAL_MS)
     t_last_status = time.ticks_ms()
     t_last_gc = time.ticks_ms()
 
@@ -103,34 +104,48 @@ def run_loop():
         raw_value, median_value, mq7_value = device.read_filtered_adc()
         now = time.ticks_ms()
 
-        if mq7_value <= settings.FAULT_MIN_VALID or mq7_value >= settings.FAULT_MAX_VALID:
+        invalid_reading = (
+            not settings.FAULT_MIN_VALID < median_value < settings.FAULT_MAX_VALID
+            or not settings.FAULT_MIN_VALID < mq7_value < settings.FAULT_MAX_VALID
+        )
+        if invalid_reading:
             fault_bad_count += 1
             fault_good_count = 0
         else:
             fault_good_count += 1
             fault_bad_count = 0
 
-        if (not fault_active) and fault_bad_count >= settings.FAULT_CONSEC_BAD:
+        fault_started = not fault_active and fault_bad_count >= settings.FAULT_CONSEC_BAD
+        if fault_started:
             fault_active = True
             print("⚠️ 센서 이상 감지:", mq7_value, raw_value, median_value)
 
         if fault_active and fault_good_count >= settings.FAULT_CONSEC_GOOD:
             fault_active = False
+            t_last_status = time.ticks_add(now, -settings.STATUS_HEARTBEAT_MS)
             print("✅ 센서 이상 해제")
 
-        if fault_active:
-            if time.ticks_diff(now, t_last_fault_log) >= settings.FAULT_LOG_MS:
-                print(
-                    "⚠️ 센서 이상 상태 유지 중...",
-                    "(filtered=%d, raw=%d, median=%d)" %
-                    (mq7_value, raw_value, median_value)
-                )
-                t_last_fault_log = now
+        if time.ticks_diff(now, t_last_adc_log) >= ADC_LOG_INTERVAL_MS:
+            quality = "valid"
+            if fault_active:
+                quality = "fault"
+            elif invalid_reading:
+                quality = "suspect"
+            print(
+                "📈 CO ADC raw=%d median=%d filtered=%d quality=%s"
+                % (raw_value, median_value, mq7_value, quality)
+            )
+            t_last_adc_log = now
 
-            if time.ticks_diff(now, t_last_status) >= settings.STATUS_HEARTBEAT_MS:
-                mqtt.publish_device_status(state="fault", value=mq7_value, reason="heartbeat")
-                t_last_status = now
+        if fault_active and (
+            fault_started or time.ticks_diff(now, t_last_status) >= settings.STATUS_HEARTBEAT_MS
+        ):
+            reason = "state_change" if fault_started else "heartbeat"
+            mqtt.publish_device_status(state="fault", value=mq7_value, reason=reason)
+            t_last_status = time.ticks_ms()
 
+        # 이상 확정 횟수와 별개로 의심 샘플은 정상·위험 판정에 사용하지 않는다.
+        if invalid_reading or fault_active:
             time.sleep_ms(100)
             continue
 
