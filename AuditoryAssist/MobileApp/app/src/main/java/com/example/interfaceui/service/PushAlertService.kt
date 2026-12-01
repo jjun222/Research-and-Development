@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import com.example.interfaceui.util.AlertNotificationVisuals
 
 class PushAlertService : FirebaseMessagingService() {
@@ -55,6 +56,12 @@ class PushAlertService : FirebaseMessagingService() {
         Log.d(TAG, "message data=${message.data}, notification=${message.notification}")
 
         val data = message.data
+        if (data["type"] == FireAlerts.TYPE) {
+            runBlocking(Dispatchers.IO) {
+                FireAlerts.fromFcm(applicationContext, data)
+            }
+            return
+        }
 
         val title = data["title"]
             ?: message.notification?.title
