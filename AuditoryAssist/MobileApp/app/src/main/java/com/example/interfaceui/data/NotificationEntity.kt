@@ -10,3 +10,10 @@ data class NotificationEntity(
     val message: String,
     val createdAt: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "fire_alert_receipts")
+data class FireAlertReceipt(
+    @PrimaryKey val eventId: String,
+    val receivedAt: Long,
+    val posted: Boolean = false
+)
