@@ -1,5 +1,6 @@
 # firebase/firebase_utils.py
 import os, json
+from threading import Lock
 import firebase_admin
 from firebase_admin import credentials, messaging
 from firebase_admin import exceptions as fae
@@ -14,6 +15,8 @@ ANDROID_CHANNEL_ID = "alerts"
 
 # 키 메타 로깅용
 _key_info_cache = None
+_firebase_lock = Lock()
+_tokens_lock = Lock()
 
 def _tail(s: str, n: int = 10) -> str:
     try:
@@ -24,21 +27,22 @@ def _tail(s: str, n: int = 10) -> str:
 def initialize_firebase():
     """Firebase Admin 1회 초기화 + 키 메타 출력"""
     global _key_info_cache
-    if firebase_admin._apps:
-        return
-    if not os.path.exists(KEY_PATH):
-        raise FileNotFoundError(f"❌ Firebase 키 파일 없음: {KEY_PATH}")
+    with _firebase_lock:
+        if firebase_admin._apps:
+            return
+        if not os.path.exists(KEY_PATH):
+            raise FileNotFoundError(f"❌ Firebase 키 파일 없음: {KEY_PATH}")
 
-    # 키 메타를 읽어 프로젝트/클라이언트 확인
-    with open(KEY_PATH, "r", encoding="utf-8") as f:
-        _key_info_cache = json.load(f)
+        # 키 메타를 읽어 프로젝트/클라이언트 확인
+        with open(KEY_PATH, "r", encoding="utf-8") as f:
+            _key_info_cache = json.load(f)
 
-    cred = credentials.Certificate(_key_info_cache)
-    firebase_admin.initialize_app(cred)
-    print("✅ Firebase Admin 초기화 완료 | "
-          f"project_id={_key_info_cache.get('project_id')} "
-          f"client_email={_key_info_cache.get('client_email')} "
-          f"key_id={_key_info_cache.get('private_key_id')}")
+        cred = credentials.Certificate(_key_info_cache)
+        firebase_admin.initialize_app(cred)
+        print("✅ Firebase Admin 초기화 완료 | "
+              f"project_id={_key_info_cache.get('project_id')} "
+              f"client_email={_key_info_cache.get('client_email')} "
+              f"key_id={_key_info_cache.get('private_key_id')}")
 
 def load_fcm_tokens(file_path: str = TOKENS_PATH):
     if not os.path.exists(file_path):
@@ -47,66 +51,75 @@ def load_fcm_tokens(file_path: str = TOKENS_PATH):
         return [line.strip() for line in f if line.strip()]
 
 def save_fcm_token(token: str, file_path: str = TOKENS_PATH):
-    tokens = load_fcm_tokens(file_path)
-    if token not in tokens:
-        # 디렉터리 없으면 생성
+    with _tokens_lock:
+        tokens = load_fcm_tokens(file_path)
+        if token in tokens:
+            print(f"ℹ️ 이미 등록된 토큰: ...{_tail(token)}")
+            return
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         with open(file_path, "a", encoding="utf-8") as f:
             f.write(token + "\n")
         print(f"✅ FCM 토큰 저장: ...{_tail(token)}")
-    else:
-        print(f"ℹ️ 이미 등록된 토큰: ...{_tail(token)}")
 
 def remove_fcm_token(bad_token: str, file_path: str = TOKENS_PATH):
     """유효하지 않은(만료/등록해제) 토큰을 파일에서 제거"""
-    if not os.path.exists(file_path):
-        return
-    tokens = load_fcm_tokens(file_path)
-    new_tokens = [t for t in tokens if t != bad_token]
-    if len(new_tokens) != len(tokens):
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(new_tokens) + ("\n" if new_tokens else ""))
-        print(f"🧹 무효 토큰 제거: ...{_tail(bad_token)}")
+    with _tokens_lock:
+        if not os.path.exists(file_path):
+            return
+        tokens = load_fcm_tokens(file_path)
+        new_tokens = [token for token in tokens if token != bad_token]
+        if len(new_tokens) != len(tokens):
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(new_tokens) + ("\n" if new_tokens else ""))
+            print(f"🧹 무효 토큰 제거: ...{_tail(bad_token)}")
 
-def send_fcm_messages(title: str, body: str, token_file: str = TOKENS_PATH):
-    """
-    안드로이드 채널/우선순위/사운드 + data 포함 전송
-    - 백그라운드: 시스템 알림 표시
-    - 포그라운드: onMessageReceived() → 로컬 알림 처리 가능
-    - 무효 토큰은 자동 정리
-    """
+def send_fcm_messages(title: str, body: str, token_file: str = TOKENS_PATH, *, fire_data=None):
+    """개별 알림은 기존 형식으로, 확정 화재는 앱이 처리하는 데이터 메시지로 발행한다."""
     initialize_firebase()
-    tokens = load_fcm_tokens(token_file)
+    with _tokens_lock:
+        tokens = load_fcm_tokens(token_file)
     if not tokens:
         print("⚠️ 전송할 토큰이 없습니다.")
         return
-
-    android_cfg = messaging.AndroidConfig(
-        priority='high',
-        notification=messaging.AndroidNotification(
-            channel_id=ANDROID_CHANNEL_ID,
-            sound='default',
-        ),
-        ttl=3600,  # 1시간
-    )
 
     common_data = {
         "via": "mqtt_server",
         "title": title,
         "body": body,
-        # 필요 시 "type": "ai_fire|shz|mq5|mq7|all_true|water|doorbell" 등 추가
     }
+    if fire_data is None:
+        notification = messaging.Notification(title=title, body=body)
+        android_cfg = messaging.AndroidConfig(
+            priority="high",
+            notification=messaging.AndroidNotification(
+                channel_id=ANDROID_CHANNEL_ID,
+                sound="default",
+            ),
+            ttl=3600,
+        )
+    else:
+        notification = None
+        android_cfg = messaging.AndroidConfig(priority="high", ttl=60)
+        common_data.update({
+            "type": "fire_confirmed",
+            "event_id": str(fire_data["event_id"]),
+            "ts_ms": str(fire_data["ts_ms"]),
+        })
 
     for token in tokens:
         msg = messaging.Message(
-            notification=messaging.Notification(title=title, body=body),
+            notification=notification,
             android=android_cfg,
             data=common_data,
             token=token,
         )
         try:
             resp = messaging.send(msg)
-            print(f"📤 FCM 전송 성공: ...{_tail(token)} → {resp}")
+            event = common_data.get("event_id")
+            if event:
+                print(f"📤 화재 확정 FCM 접수: event_id={event} → {resp}")
+            else:
+                print(f"📤 FCM 전송 성공: ...{_tail(token)} → {resp}")
 
         except RefreshError as e:
             # ➜ 서비스계정 키/프로젝트/서버시간 문제일 확률 99%
@@ -124,7 +137,8 @@ def send_fcm_messages(title: str, body: str, token_file: str = TOKENS_PATH):
             # 대표적인 만료/등록해제 케이스 제거
             code_s = getattr(e, "code", None)
             msg_s  = str(e)
-            if (code_s and str(code_s).upper() in ("UNREGISTERED", "INVALID_ARGUMENT")) \
+            code = str(code_s or "").upper()
+            if code == "UNREGISTERED" or (fire_data is None and code == "INVALID_ARGUMENT") \
                or ("not registered" in msg_s.lower()) \
                or ("unregistered" in msg_s.lower()):
                 print(f"❌ 무효/만료 토큰: ...{_tail(token)} → 자동 제거")
