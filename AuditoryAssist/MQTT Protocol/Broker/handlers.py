@@ -84,19 +84,21 @@ _PING_HOST = ("8.8.8.8", 53)
 _PING_TIMEOUT = 2
 
 
-def alert_message(title, body):
+def alert_message(title, body, *, fire_data=None):
     if not PUSH_ENABLED:
         return
 
     def _bg_send():
         try:
-            try:
-                s = socket.create_connection(_PING_HOST, timeout=_PING_TIMEOUT)
-                s.close()
-            except Exception:
-                return
-
-            send_fcm_messages(title, body)
+            if fire_data is None:
+                try:
+                    with socket.create_connection(_PING_HOST, timeout=_PING_TIMEOUT):
+                        pass
+                except OSError:
+                    return
+                send_fcm_messages(title, body)
+            else:
+                send_fcm_messages(title, body, fire_data=fire_data)
 
         except Exception as e:
             print("⚠️ FCM send error:", e)
@@ -128,7 +130,8 @@ def handle_mq7(payload, client, context):
         return
 
     context["sensor_status"][sid] = True
-    context.get("sensor_detected_at_ms", {})[sid] = _now_ms()
+    if payload.get("reason") != "heartbeat":
+        context.get("sensor_detected_at_ms", {})[sid] = _now_ms()
 
     print(f"☠️ MQ7 위험 감지: sensor={sid}, status={status}, value={value}")
 
@@ -152,7 +155,8 @@ def handle_gas(payload, client, context):
         return
 
     context["sensor_status"][sid] = True
-    context.get("sensor_detected_at_ms", {})[sid] = _now_ms()
+    if payload.get("reason") != "heartbeat":
+        context.get("sensor_detected_at_ms", {})[sid] = _now_ms()
 
     print(f"🧪 GAS 위험 감지: sensor={sid}, status={status}, value={value}")
     publish_hex_flash(client, context, "#8300FD", sensor_id=sid, duration_sec=5)
