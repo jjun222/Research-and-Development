@@ -1,0 +1,147 @@
+import errno
+import machine
+import neopixel
+import os
+import time
+import ujson
+
+import mood_config as config
+
+
+BLACK = (0, 0, 0)
+RED = (255, 0, 0)
+NAMED_COLORS = {
+    "red": RED,
+    "yellow": (255, 255, 0),
+    "green": (0, 255, 0),
+    "blue": (0, 0, 255),
+    "purple": (128, 0, 128),
+    "brown": (165, 42, 42),
+    "white": (255, 255, 255),
+    "black": BLACK,
+}
+
+
+def color_rgb(color):
+    text = color.strip()
+    if text.startswith("#"):
+        text = text[1:]
+    if len(text) != 6 or any(c not in "0123456789abcdefABCDEF" for c in text):
+        raise ValueError("invalid RGB color")
+    return (int(text[:2], 16), int(text[2:4], 16), int(text[4:], 16))
+
+
+def brightness_value(value):
+    if type(value) not in (str, int):
+        raise ValueError("invalid brightness")
+    level = int(value)
+    if not 0 <= level <= 255:
+        raise ValueError("invalid brightness")
+    return level
+
+
+def scaled_color(color, level):
+    red, green, blue = color
+    return (red * level // 255, green * level // 255, blue * level // 255)
+
+
+def load_settings():
+    try:
+        with open(config.MOOD_PATH, "r") as file:
+            data = ujson.loads(file.read())
+        return color_rgb(data["color"]), brightness_value(data["brightness"]), True
+    except OSError as error:
+        if not error.args or error.args[0] != errno.ENOENT:
+            print("무드등 설정 읽기 실패:", error)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        print("무드등 설정 파일 형식 오류")
+    return config.DEFAULT_MOOD_RGB, config.DEFAULT_BRIGHTNESS, False
+
+
+def save_settings(color, level):
+    temp_path = config.MOOD_PATH + ".tmp"
+    with open(temp_path, "w") as file:
+        file.write(ujson.dumps({"color": "#%02X%02X%02X" % color, "brightness": level}))
+    os.rename(temp_path, config.MOOD_PATH)
+
+
+class Lamp:
+    def __init__(self):
+        self.pixels = neopixel.NeoPixel(machine.Pin(config.NEO_PIN), config.NUM_LED)
+        self.mood_rgb, self.brightness, self.has_saved_settings = load_settings()
+        self.off = False
+        self.effect = None
+        self.last_color = None
+
+    def base(self):
+        return BLACK if self.off else scaled_color(self.mood_rgb, self.brightness)
+
+    def output(self, color):
+        if color == self.last_color:
+            return
+        self.last_color = None
+        self.pixels.fill(color)
+        self.pixels.write()
+        self.last_color = color
+
+    def apply_mood(self, rgb, level, now):
+        try:
+            self.output(scaled_color(rgb, level))
+            if not self.has_saved_settings or (rgb, level) != (self.mood_rgb, self.brightness):
+                save_settings(rgb, level)
+        except (OSError, RuntimeError, ValueError) as error:
+            print("무드등 적용 또는 저장 실패:", error)
+            try:
+                self.render(now)
+            except (OSError, RuntimeError, ValueError):
+                print("이전 무드등 표시 복구 실패")
+            return "write_failed"
+        self.mood_rgb, self.brightness = rgb, level
+        self.has_saved_settings = True
+        self.off = False
+        self.effect = None
+        return "applied"
+
+    def start_effect(self, kind, color, duration_ms, now):
+        end = time.ticks_add(now, duration_ms)
+        if kind == "fire" and self.fire_active(now):
+            _, _, started, previous_end = self.effect
+            if time.ticks_diff(end, previous_end) > 0:
+                self.effect = (kind, color, started, end)
+        else:
+            self.effect = (kind, color, now, end)
+        self.render(now)
+
+    def fire_active(self, now):
+        return (
+            self.effect is not None and self.effect[0] == "fire"
+            and time.ticks_diff(self.effect[3], now) > 0
+        )
+
+    def turn_off(self, now):
+        self.effect = None
+        self.off = True
+        self.render(now)
+
+    def render(self, now):
+        base = self.base()
+        if self.effect is None:
+            self.output(base)
+            return
+        kind, color, started, end = self.effect
+        if time.ticks_diff(now, end) >= 0:
+            self.effect = None
+            self.output(base)
+            return
+        if kind == "flash":
+            self.output(scaled_color(color, self.brightness))
+            return
+
+        even_phase = (time.ticks_diff(now, started) // config.BLINK_STEP_MS) % 2 == 0
+        if kind == "fire":
+            # Allow the phases to remain distinguishable with a plain red mood.
+            if base[0] >= 200 and base[1] <= 30 and base[2] <= 30:
+                base = BLACK
+            self.output(RED if even_phase else base)
+        else:
+            self.output(base if even_phase else scaled_color(color, self.brightness))
