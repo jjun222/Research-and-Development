@@ -94,3 +94,46 @@ class SetupPortal:
 
         self.server = socket.socket()
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("0.0.0.0", 80))
+        self.server.listen(1)
+        self.server.setblocking(False)
+        self.poll = select.poll()
+        self.poll.register(self.server, select.POLLIN)
+        print("AP 모드 시작:", config.AP_SSID, ap.ifconfig()[0])
+
+    def service(self, now):
+        if self.reset_at is not None:
+            if time.ticks_diff(now, self.reset_at) >= 0:
+                self.server.close()
+                machine.reset()
+            return
+        if not self.poll.poll(0):
+            return
+
+        try:
+            client, _ = self.server.accept()
+        except OSError:
+            return
+
+        try:
+            client.settimeout(1)
+            try:
+                fields = read_request(client)
+                if fields is None:
+                    respond(client, FORM)
+                    return
+                self.save_config(
+                    fields.get(b"ssid", ""),
+                    fields.get(b"pw", ""),
+                    fields.get(b"broker", "").strip(),
+                )
+            except ValueError:
+                respond(client, BAD_REQUEST, "400 Bad Request")
+                return
+
+            self.reset_at = time.ticks_add(time.ticks_ms(), 3000)
+            respond(client, SAVED)
+        except OSError as error:
+            print("설정 포털 요청 처리 오류:", error)
+        finally:
+            client.close()
