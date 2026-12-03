@@ -3,7 +3,7 @@ import socket
 import time
 import ujson
 
-from umqtt.simple import MQTTClient, MQTTException
+from simple import MQTTClient, MQTTException
 
 import flame_config as config
 
