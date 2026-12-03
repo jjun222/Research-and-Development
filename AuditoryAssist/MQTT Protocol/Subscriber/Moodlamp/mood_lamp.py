@@ -68,7 +68,13 @@ def save_settings(color, level):
 class Lamp:
     def __init__(self):
         self.pixels = neopixel.NeoPixel(machine.Pin(config.NEO_PIN), config.NUM_LED)
-        self.mood_rgb, self.brightness, self.has_saved_settings = load_settings()
+        saved_rgb, saved_brightness, has_saved = load_settings()
+        self.saved_settings = (saved_rgb, saved_brightness) if has_saved else None
+        if config.START_WITH_DEFAULT_MOOD:
+            self.mood_rgb = config.DEFAULT_MOOD_RGB
+            self.brightness = config.DEFAULT_BRIGHTNESS
+        else:
+            self.mood_rgb, self.brightness = saved_rgb, saved_brightness
         self.off = False
         self.effect = None
         self.last_color = None
@@ -87,7 +93,7 @@ class Lamp:
     def apply_mood(self, rgb, level, now):
         try:
             self.output(scaled_color(rgb, level))
-            if not self.has_saved_settings or (rgb, level) != (self.mood_rgb, self.brightness):
+            if (rgb, level) != self.saved_settings:
                 save_settings(rgb, level)
         except (OSError, RuntimeError, ValueError) as error:
             print("무드등 적용 또는 저장 실패:", error)
@@ -97,7 +103,7 @@ class Lamp:
                 print("이전 무드등 표시 복구 실패")
             return "write_failed"
         self.mood_rgb, self.brightness = rgb, level
-        self.has_saved_settings = True
+        self.saved_settings = (rgb, level)
         self.off = False
         self.effect = None
         return "applied"
