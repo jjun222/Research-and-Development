@@ -79,7 +79,17 @@
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnMoveCamera"
                 style="@style/HomeButton"
-                android:text="@string/home_video" />
+                android:text="@string/camera_button" />
+
+            <TextView
+                android:id="@+id/homeCameraInfo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="@string/camera_wait_registry"
+                android:textColor="?attr/colorOnSurface"
+                android:textIsSelectable="true"
+                android:textSize="16sp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnMoveCheck"
