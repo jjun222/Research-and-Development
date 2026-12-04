@@ -39,6 +39,11 @@ class MqttHelper private constructor(
     var recentFireUntil: Long = 0L
         private set
 
+    // 같은 브로커로 자동 재접속해도 이전 세션의 카메라 상태를 재사용하지 않는다.
+    @Volatile
+    var cameraSession = Any()
+        private set
+
     private val waiters = mutableListOf<(Throwable?) -> Unit>()
 
     private val options = MqttConnectOptions().apply {
@@ -64,13 +69,14 @@ class MqttHelper private constructor(
             }
 
             override fun connectionLost(cause: Throwable?) {
+                cameraSession = Any()
                 lastServerReply = 0L
                 serverOffline = false
                 Log.w(TAG, "MQTT connection lost", cause)
             }
 
             override fun messageArrived(topic: String?, message: MqttMessage?) {
-                if (topic == null || message == null) return
+                if (topic == null || message == null || instance !== this@MqttHelper) return
 
                 val body = message.toString()
                 updateHomeStatus(topic, body, message.isRetained)
@@ -230,6 +236,7 @@ class MqttHelper private constructor(
     }
 
     fun disconnect() {
+        cameraSession = Any()
         lastServerReply = 0L
         serverOffline = false
         if (isConnected) {
