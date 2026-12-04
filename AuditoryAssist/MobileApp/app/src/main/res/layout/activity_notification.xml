@@ -1,37 +1,64 @@
 <?xml version="1.0" encoding="utf-8"?>
-<androidx.coordinatorlayout.widget.CoordinatorLayout
-    xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/notificationRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:fitsSystemWindows="true"
+    android:background="?attr/colorSurface"
+    android:orientation="vertical"
     tools:context=".ui1.NotificationActivity">
 
-    <!-- 상단 AppBar + 뒤로가기 있는 툴바 -->
-    <com.google.android.material.appbar.AppBarLayout
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:theme="@style/ThemeOverlay.Material3.ActionBar">
+        android:gravity="center_vertical"
+        android:minHeight="56dp"
+        android:orientation="horizontal"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp">
 
-        <com.google.android.material.appbar.MaterialToolbar
-            android:id="@+id/toolbar"
-            android:layout_width="match_parent"
-            android:layout_height="?attr/actionBarSize"
-            android:background="?attr/colorSurface"
-            app:navigationIcon="@drawable/ic_arrow_back_24"
-            app:title="@string/notifications_title"
-            app:titleCentered="true"
-            app:titleTextColor="?attr/colorOnSurface" />
-    </com.google.android.material.appbar.AppBarLayout>
+        <androidx.appcompat.widget.AppCompatImageButton
+            android:id="@+id/btnNotificationBack"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/back"
+            android:scaleType="center"
+            app:srcCompat="@drawable/ic_arrow_back_24"
+            app:tint="?attr/colorOnSurface" />
 
-    <!-- 스크롤 영역 -->
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:accessibilityHeading="true"
+            android:gravity="center"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:text="@string/menu_notification"
+            android:textColor="?attr/colorOnSurface"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <androidx.appcompat.widget.AppCompatImageButton
+            android:id="@+id/btnClear"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/cd_clear_notifications"
+            android:scaleType="center"
+            android:visibility="invisible"
+            app:srcCompat="@drawable/ic_delete_24"
+            app:tint="?attr/colorError" />
+
+    </LinearLayout>
+
     <FrameLayout
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        app:layout_behavior="@string/appbar_scrolling_view_behavior">
+        android:layout_height="0dp"
+        android:layout_weight="1">
 
-        <!-- 당겨서 새로고침까지 고려 -->
         <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
             android:id="@+id/swipeRefresh"
             android:layout_width="match_parent"
@@ -43,48 +70,24 @@
                 android:layout_height="match_parent"
                 android:clipToPadding="false"
                 android:paddingStart="16dp"
+                android:paddingTop="8dp"
                 android:paddingEnd="16dp"
-                android:paddingBottom="88dp"
-                tools:listitem="@layout/item_notification"/>
+                android:paddingBottom="8dp"
+                tools:listitem="@layout/item_notification" />
         </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
 
-        <!-- 비어있을 때 문구 -->
         <TextView
             android:id="@+id/tvEmpty"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="center"
+            android:accessibilityLiveRegion="polite"
+            android:padding="16dp"
             android:text="@string/no_notifications"
             android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
             android:textColor="?attr/colorOnSurfaceVariant"
-            android:padding="16dp"
             android:visibility="gone"
-            tools:visibility="visible"/>
+            tools:visibility="visible" />
+
     </FrameLayout>
-
-    <!-- 오른쪽 하단: 알림 수동 추가(테스트) -->
-    <com.google.android.material.floatingactionbutton.FloatingActionButton
-        android:id="@+id/btnAdd"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginEnd="16dp"
-        android:layout_marginBottom="16dp"
-        android:contentDescription="@string/cd_add_notification"
-        app:layout_anchorGravity="bottom|end"
-        app:tint="?attr/colorOnPrimaryContainer"
-        app:backgroundTint="?attr/colorPrimaryContainer"
-        app:srcCompat="@drawable/ic_add_24"/>
-
-    <!-- 왼쪽 하단: 전체 삭제 -->
-    <com.google.android.material.floatingactionbutton.FloatingActionButton
-        android:id="@+id/btnClear"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginStart="16dp"
-        android:layout_marginBottom="16dp"
-        android:contentDescription="@string/cd_clear_notifications"
-        app:layout_anchorGravity="bottom|start"
-        app:tint="?attr/colorOnErrorContainer"
-        app:backgroundTint="?attr/colorErrorContainer"
-        app:srcCompat="@drawable/ic_delete_24"/>
-</androidx.coordinatorlayout.widget.CoordinatorLayout>
+</LinearLayout>
