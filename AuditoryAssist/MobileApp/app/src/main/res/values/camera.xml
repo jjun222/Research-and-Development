@@ -13,4 +13,5 @@
     <string name="camera_power_help">카메라 전원과 Wi-Fi 연결을 확인해 주세요.</string>
     <string name="camera_retry_help">잠시 후 자동으로 다시 연결합니다.</string>
     <string name="camera_frame_description">AI 화재 카메라 실시간 영상</string>
+    <string name="camera_fullscreen">전체화면</string>
 </resources>
