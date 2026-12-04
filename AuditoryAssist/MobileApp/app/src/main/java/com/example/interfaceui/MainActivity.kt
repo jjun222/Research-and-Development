@@ -47,7 +47,7 @@ class MainActivity : AppCompatActivity() {
     private var searching = false
     private var sawConnection = false
 
-    private lateinit var cameraInfo: TextView
+    private lateinit var cameraOffline: View
     private lateinit var status: TextView
 
     private val askPermission = registerForActivityResult(
@@ -61,7 +61,7 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
 
-        cameraInfo = findViewById(R.id.homeCameraInfo)
+        cameraOffline = findViewById(R.id.homeCameraOffline)
         status = findViewById(R.id.homeStatus)
 
         ViewCompat.setOnApplyWindowInsetsListener(
@@ -136,10 +136,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun render(now: Long) {
-        val camera = CameraRegistryStore.snapshot(this)
-        val address = camera.lastUrl ?: getString(R.string.camera_no_address)
-        val info = getString(R.string.camera_home_info, getString(camera.status), address)
-        if (cameraInfo.text.toString() != info) cameraInfo.text = info
+        cameraOffline.isVisible =
+            CameraRegistryStore.snapshot(this).status == R.string.camera_offline
 
         val helper = MqttHelper.instance
         val connected = helper?.isConnected == true
