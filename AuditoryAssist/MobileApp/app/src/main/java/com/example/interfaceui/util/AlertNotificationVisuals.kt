@@ -7,23 +7,31 @@ import androidx.core.graphics.drawable.toBitmap
 import com.example.interfaceui.R
 
 object AlertNotificationVisuals {
+    private val coWord = Regex("""(?<![a-z0-9])(?:co(?!₂)|mq[-_ ]?7)(?![a-z0-9])""")
+    private val gasWord = Regex("""(?<![a-z0-9])(?:gas|mq[-_ ]?5)(?![a-z0-9])""")
 
     fun resolveType(explicitType: String?, title: String?, body: String?): String {
-        val normalized = normalizeExplicitType(explicitType)
-        if (normalized != null) return normalized
+        return normalizeExplicitType(explicitType)
+            ?: inferType(title)
+            ?: inferType(body)
+            ?: "system"
+    }
 
-        val text = "${title.orEmpty()} ${body.orEmpty()}".trim().lowercase()
-
+    private fun inferType(value: String?): String? {
+        val text = value.orEmpty().trim().lowercase()
         return when {
             text.contains("화재 확정") || text.contains("fire_confirmed") || text.contains("all_true") -> "fire_confirmed"
-            text.contains("ai 불") || (text.contains("ai") && text.contains("카메라") && text.contains("불")) -> "ai_fire"
+            text.contains("ai 불") || text.contains("ai_fire") || text.contains("ai_d_fire") ||
+                (text.contains("ai") && text.contains("카메라") &&
+                    (text.contains("화재") || text.contains("불이") || text.contains("불꽃"))) -> "ai_fire"
+            text.contains("fire_alert") -> "fire_alert"
             text.contains("불꽃") || text.contains("flame") -> "flame"
-            text.contains("일산화탄소") || text.contains(" co ") || text.contains("mq7") -> "co"
-            text.contains("가스") || text.contains("gas") || text.contains("mq5") -> "gas"
+            text.contains("일산화탄소") || coWord.containsMatchIn(text) -> "co"
+            text.contains("가스") || gasWord.containsMatchIn(text) -> "gas"
             text.contains("수위") || text.contains("누수") || text.contains("물 넘침") || text.contains("water") -> "water"
-            text.contains("초인종") || text.contains("button_pressed") || text.contains("doorbell") || text.contains("문") -> "doorbell"
-            text.contains("화재") || text.contains("불") -> "fire_alert"
-            else -> "system"
+            text.contains("초인종") || text.contains("button_pressed") || text.contains("doorbell") -> "doorbell"
+            text.contains("화재") -> "fire_alert"
+            else -> null
         }
     }
 
@@ -61,7 +69,6 @@ object AlertNotificationVisuals {
         }
     }
 
-    // 상태바 small icon은 너무 복잡하면 깨질 수 있어서
-    // 우선은 공통 아이콘 유지하는 방식을 추천
+    // 상태 표시줄에서는 Android의 작은 알림 아이콘 규격에 맞춰 공통 종 모양을 사용한다.
     fun smallIconRes(): Int = R.drawable.ic_notification
 }
