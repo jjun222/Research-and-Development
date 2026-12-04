@@ -9,7 +9,13 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.activity.enableEdgeToEdge
+import androidx.annotation.StringRes
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
+import androidx.core.view.updatePadding
 import androidx.lifecycle.lifecycleScope
 import com.example.interfaceui.MqttHelper
 import com.example.interfaceui.R
@@ -26,9 +32,12 @@ import java.io.IOException
 
 class LiveVideoActivity : AppCompatActivity() {
     private lateinit var frame: ImageView
+    private lateinit var videoCard: View
     private lateinit var status: TextView
-    private lateinit var fps: TextView
+    private lateinit var help: TextView
+    private lateinit var progress: View
     private lateinit var retry: View
+
     private val handler = Handler(Looper.getMainLooper())
     private var target: String? = null
     private var reader: MjpegReader? = null
@@ -36,6 +45,8 @@ class LiveVideoActivity : AppCompatActivity() {
     private var retryAfter = 0L
     private var nextDiscovery = 0L
     private var discovering = false
+    private var playbackFailed = false
+    private var renderedState = 0
 
     private val tick = object : Runnable {
         override fun run() {
@@ -46,12 +57,24 @@ class LiveVideoActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContentView(R.layout.activity_live_video)
-        setupToolbarBack(titleText = getString(R.string.camera_button))
+        setupToolbarBack()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.liveRoot)) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.updatePadding(left = bars.left, top = bars.top, right = bars.right, bottom = bars.bottom)
+            insets
+        }
+
         frame = findViewById(R.id.imgFrame)
+        videoCard = findViewById(R.id.videoCard)
         status = findViewById(R.id.tvStatus)
-        fps = findViewById(R.id.tvFps)
+        help = findViewById(R.id.tvCameraHelp)
+        progress = findViewById(R.id.cameraProgress)
         retry = findViewById(R.id.btnReconnect)
         retry.setOnClickListener { refresh(force = true) }
     }
@@ -65,13 +88,15 @@ class LiveVideoActivity : AppCompatActivity() {
     override fun onStop() {
         handler.removeCallbacks(tick)
         target = null
+        playbackFailed = false
         stopReader()
         super.onStop()
     }
 
     private fun refresh(force: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
-        if (MqttHelper.instance?.isConnected == true) {
+        val brokerConnected = MqttHelper.instance?.isConnected == true
+        if (brokerConnected) {
             nextDiscovery = now + 30_000L
         } else if (!discovering && now >= nextDiscovery) {
             discovering = true
@@ -84,16 +109,36 @@ class LiveVideoActivity : AppCompatActivity() {
         val camera = CameraRegistryStore.snapshot(this)
         val url = camera.playableUrl
         if (url != target || force) {
+            if (url != target) playbackFailed = false
             stopReader()
             target = url
             retryAfter = 0L
         }
-        retry.isEnabled = url != null
+
         if (url == null) {
-            status.setText(camera.status)
+            showState(if (brokerConnected) camera.status else R.string.camera_no_broker)
         } else if (reader == null && now >= retryAfter) {
             startReader(url)
         }
+    }
+
+    private fun showState(@StringRes message: Int) {
+        if (renderedState == message) return
+        renderedState = message
+
+        status.setText(message)
+        retry.isVisible = message == R.string.camera_retrying
+        val hint = when (message) {
+            R.string.camera_no_broker -> R.string.camera_wifi_help
+            R.string.camera_wait_registry, R.string.camera_wait_status, R.string.camera_offline ->
+                R.string.camera_power_help
+            R.string.camera_retrying -> R.string.camera_retry_help
+            else -> 0
+        }
+        if (hint != 0) help.setText(hint)
+        help.isVisible = hint != 0
+        progress.isVisible = message != R.string.camera_playing && message != R.string.camera_offline
+        videoCard.isVisible = message == R.string.camera_playing
     }
 
     private fun stopReader() {
@@ -103,35 +148,22 @@ class LiveVideoActivity : AppCompatActivity() {
         job?.cancel()
         job = null
         frame.setImageDrawable(null)
-        fps.visibility = View.GONE
     }
 
     private fun startReader(url: String) {
         val active = MjpegReader(url)
         reader = active
-        status.setText(R.string.camera_connecting)
+        showState(if (playbackFailed) R.string.camera_retrying else R.string.camera_connecting)
         job = lifecycleScope.launch {
-            var firstFrameAt = 0L
-            var frames = 0
             try {
                 withContext(Dispatchers.IO) {
                     active.read { image ->
                         withContext(Dispatchers.Main.immediate) {
                             if (reader === active) {
                                 frame.setImageBitmap(image)
-                                val now = SystemClock.elapsedRealtime()
-                                if (firstFrameAt == 0L) {
-                                    status.setText(R.string.camera_playing)
-                                    firstFrameAt = now
-                                } else {
-                                    frames++
-                                    val elapsed = now - firstFrameAt
-                                    if (elapsed >= 1_000L) {
-                                        fps.text = getString(R.string.camera_fps, frames * 1000.0 / elapsed)
-                                        fps.visibility = View.VISIBLE
-                                        firstFrameAt = now
-                                        frames = 0
-                                    }
+                                if (renderedState != R.string.camera_playing) {
+                                    playbackFailed = false
+                                    showState(R.string.camera_playing)
                                 }
                             }
                         }
@@ -145,9 +177,9 @@ class LiveVideoActivity : AppCompatActivity() {
                 if (reader === active) {
                     reader = null
                     frame.setImageDrawable(null)
-                    fps.visibility = View.GONE
-                    status.setText(R.string.camera_retrying)
+                    playbackFailed = true
                     retryAfter = SystemClock.elapsedRealtime() + 3_000L
+                    showState(R.string.camera_retrying)
                 }
             }
         }
