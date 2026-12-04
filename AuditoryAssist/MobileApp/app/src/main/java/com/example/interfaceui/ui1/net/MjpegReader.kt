@@ -2,90 +2,56 @@ package com.example.interfaceui.net
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.yield
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import kotlin.coroutines.cancellation.CancellationException
+import java.io.EOFException
+import java.io.IOException
 
-class MjpegReader(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .retryOnConnectionFailure(true)
-        .build()
-) {
+class MjpegReader(url: String) {
+    private val call = client.newCall(
+        Request.Builder().url(url).header("User-Agent", "Android-MJPEG").build()
+    )
 
-    /**
-     * MJPEG(multipart/x-mixed-replace) 스트림을 읽어 JPEG 프레임을 콜백으로 전달.
-     * cancelRequested() 가 true를 반환하면 루프 종료.
-     */
-    @Throws(Exception::class)
-    suspend fun read(
-        url: String,
-        onFrame: (Bitmap) -> Unit,
-        onConnected: () -> Unit = {},
-        onDisconnected: (Throwable?) -> Unit = {},
-        cancelRequested: suspend () -> Boolean
-    ) {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Android-MJPEG")
-            .build()
+    fun cancel() = call.cancel()
 
-        val call = client.newCall(req)
-        val resp = call.execute()
-        if (!resp.isSuccessful) {
-            resp.close()
-            throw IllegalStateException("HTTP ${resp.code}")
-        }
-        onConnected()
-
-        val `is`: InputStream = resp.body!!.byteStream()
-        var prev = -1
-        var collecting = false
-        val baos = ByteArrayOutputStream()
-        val buf = ByteArray(8 * 1024)
-
-        try {
-            while (true) {
-                if (cancelRequested()) break
-                val read = `is`.read(buf)
-                if (read == -1) break
-                for (i in 0 until read) {
-                    val b = buf[i].toInt() and 0xFF
-                    if (!collecting) {
-                        if (prev == 0xFF && b == 0xD8) {
-                            collecting = true
-                            baos.reset()
-                            baos.write(0xFF)
-                            baos.write(0xD8)
-                        }
-                    } else {
-                        baos.write(b)
-                        if (prev == 0xFF && b == 0xD9) {
-                            // 한 프레임 완성
-                            val data = baos.toByteArray()
-                            BitmapFactory.decodeByteArray(data, 0, data.size)?.let { bmp ->
-                                onFrame(bmp)
-                            }
+    // 호출자가 IO 스레드에서 실행한다. cancel()은 대기 중인 HTTP 읽기도 중단한다.
+    suspend fun read(onFrame: suspend (Bitmap) -> Unit) {
+        call.execute().use { response ->
+            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            val body = response.body ?: throw IOException("Empty response")
+            val input = body.byteStream()
+            val buffer = ByteArray(8192)
+            val jpeg = ByteArrayOutputStream()
+            var collecting = false
+            var previous = -1
+            while (!call.isCanceled()) {
+                val count = input.read(buffer)
+                if (count < 0) throw EOFException("MJPEG stream ended")
+                for (i in 0 until count) {
+                    val byte = buffer[i].toInt() and 0xff
+                    if (collecting) {
+                        jpeg.write(byte)
+                        if (jpeg.size() > MAX_FRAME_BYTES) throw IOException("Frame too large")
+                        if (previous == 0xff && byte == 0xd9) {
                             collecting = false
+                            val bytes = jpeg.toByteArray()
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { onFrame(it) }
                         }
+                    } else if (previous == 0xff && byte == 0xd8) {
+                        jpeg.reset()
+                        jpeg.write(0xff)
+                        jpeg.write(0xd8)
+                        collecting = true
                     }
-                    prev = b
+                    previous = byte
                 }
-                // 협조적 취소
-                yield()
             }
-        } catch (ce: CancellationException) {
-            onDisconnected(null)
-            throw ce
-        } catch (t: Throwable) {
-            onDisconnected(t)
-            throw t
-        } finally {
-            try { `is`.close() } catch (_: Exception) {}
-            resp.close()
         }
+    }
+
+    private companion object {
+        val client = OkHttpClient()
+        const val MAX_FRAME_BYTES = 16 * 1024 * 1024
     }
 }
