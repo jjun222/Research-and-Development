@@ -1,15 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="camera_button">AI 화재 카메라</string>
-    <string name="camera_home_info">%1$s\n카메라 주소(최근 수신)\n%2$s</string>
-    <string name="camera_no_address">아직 수신한 주소가 없습니다</string>
-    <string name="camera_wait_registry">카메라 등록 대기 중</string>
-    <string name="camera_wait_status">카메라 상태 확인 중</string>
-    <string name="camera_no_broker">중앙 서버 연결 대기 중</string>
-    <string name="camera_offline">카메라 오프라인</string>
+    <string name="camera_wait_registry">카메라를 찾는 중</string>
+    <string name="camera_wait_status">카메라 응답을 기다리는 중</string>
+    <string name="camera_no_broker">중앙 서버에 연결하는 중</string>
+    <string name="camera_offline">카메라 연결 끊김</string>
     <string name="camera_online">카메라 온라인</string>
-    <string name="camera_connecting">영상 연결 중…</string>
+    <string name="camera_connecting">영상을 불러오는 중</string>
     <string name="camera_playing">실시간 영상 재생 중</string>
-    <string name="camera_retrying">영상 수신 실패 · 다시 연결 중</string>
-    <string name="camera_fps">FPS %1$.1f</string>
+    <string name="camera_retrying">영상을 불러오지 못했어요</string>
+    <string name="camera_wifi_help">휴대폰이 집의 Wi-Fi에 연결되어 있는지 확인해 주세요.</string>
+    <string name="camera_power_help">카메라 전원과 Wi-Fi 연결을 확인해 주세요.</string>
+    <string name="camera_retry_help">잠시 후 자동으로 다시 연결합니다.</string>
+    <string name="camera_frame_description">AI 화재 카메라 실시간 영상</string>
 </resources>
