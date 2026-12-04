@@ -1,0 +1,93 @@
+[
+  {
+    "id": "9f3c24de02a74360",
+    "type": "tab",
+    "label": "AuditoryAssist 개별 센서 시험",
+    "disabled": false,
+    "info": "대시보드에서 선택한 센서 감지 이벤트를 MQTT로 발행합니다.",
+    "env": []
+  },
+  {
+    "id": "9f3c24de02a74361",
+    "type": "ui_tab",
+    "name": "센서 시험",
+    "icon": "build",
+    "order": 5,
+    "disabled": false,
+    "hidden": false
+  },
+  {
+    "id": "9f3c24de02a74362",
+    "type": "ui_group",
+    "name": "개별 센서 시험",
+    "tab": "9f3c24de02a74361",
+    "order": 1,
+    "disp": true,
+    "width": "12",
+    "collapse": false,
+    "className": ""
+  },
+  {
+    "id": "9f3c24de02a74363",
+    "type": "ui_template",
+    "z": "9f3c24de02a74360",
+    "group": "9f3c24de02a74362",
+    "name": "센서별 시험 버튼",
+    "order": 1,
+    "width": "12",
+    "height": "7",
+    "format": "<div ng-init=\"form={selected:null}; sensors=[{id:'co',name:'일산화탄소 센서'},{id:'gas',name:'가스 센서'},{id:'flame',name:'불꽃 감지 센서'},{id:'ai',name:'AI 카메라 감지'},{id:'water',name:'수위 센서'},{id:'doorbell',name:'버튼 센서'}]\">\n  <p>시험 메시지로 무드등과 스마트폰 알림이 동작할 수 있습니다.</p>\n  <div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:4px\">\n    <md-button ng-repeat=\"sensor in sensors track by sensor.id\" class=\"md-raised\" ng-disabled=\"form.selected !== null\" ng-click=\"form.selected=sensor\" style=\"margin:0;white-space:normal;line-height:1.4;padding:8px\">{{sensor.name}}</md-button>\n  </div>\n  <div ng-if=\"form.selected\">\n    <p><strong>{{form.selected.name}}</strong> 시험을 실행할까요?</p>\n    <p ng-if=\"form.selected.id === 'ai'\">AI 감지 시험은 화재 확정 경보를 즉시 실행합니다.</p>\n    <md-button class=\"md-raised md-primary\" ng-click=\"send({payload:form.selected.id}); form.selected=null\">시험 실행</md-button>\n    <md-button ng-click=\"form.selected=null\">취소</md-button>\n  </div>\n  <p role=\"status\" ng-if=\"!form.selected\" ng-bind=\"msg.payload\"></p>\n</div>",
+    "storeOutMessages": false,
+    "fwdInMessages": false,
+    "resendOnRefresh": false,
+    "templateScope": "local",
+    "className": "",
+    "x": 160,
+    "y": 80,
+    "wires": [["9f3c24de02a74365"]]
+  },
+  {
+    "id": "9f3c24de02a74364",
+    "type": "status",
+    "z": "9f3c24de02a74360",
+    "name": "센서 시험용 MQTT 연결 상태",
+    "scope": ["9f3c24de02a74366"],
+    "x": 180,
+    "y": 140,
+    "wires": [["9f3c24de02a74365"]]
+  },
+  {
+    "id": "9f3c24de02a74365",
+    "type": "function",
+    "z": "9f3c24de02a74360",
+    "name": "선택한 센서 시험 메시지 생성",
+    "func": "if (msg.status) {\n    const text = msg.status.text;\n    context.set('brokerConnected', text === 'node-red:common.status.connected' || text === 'connected');\n    return null;\n}\n\nconst tests = {\n    co: { label: '일산화탄소 센서', topic: 'mq7/sensor', sensorId: 'mq7_sensor_pico', event: 'mq7_detected', status: '일산화탄소 감지', combination: true },\n    gas: { label: '가스 센서', topic: 'gas/sensor', sensorId: 'gas_sensor_pico', event: 'gas_detected', status: '가스 감지', combination: true },\n    flame: { label: '불꽃 감지 센서', topic: 'shz/sensor', sensorId: 'shz_sensor_pico', event: 'shz_detected', status: '불꽃 감지', combination: true },\n    ai: { label: 'AI 카메라 감지', topic: 'AI_fire_alert', sensorId: 'AI_D_fire', event: 'fire_detected', status: 'AI 불 감지' },\n    water: { label: '수위 센서', topic: 'water_level/sensor', sensorId: 'water_level_1', event: 'water_detected', status: '수위 감지' },\n    doorbell: { label: '버튼 센서', topic: 'doorbell/sensor', sensorId: 'doorbell_1', event: 'button_pressed', status: '버튼 눌림' }\n};\n\nconst id = msg.payload;\nif (typeof id !== 'string' || !Object.hasOwn(tests, id)) return null;\nconst test = tests[id];\nconst reply = { socketid: msg.socketid };\nif (context.get('brokerConnected') !== true) {\n    reply.payload = 'MQTT 브로커에 연결되면 다시 시험해 주세요.';\n    return [null, reply];\n}\n\nconst now = Date.now();\nconst nextTestAt = context.get('nextTestAt') || 0;\nconst nextCombinationAt = test.combination ? context.get('nextCombinationAt') || 0 : 0;\nconst waitMs = Math.max(nextTestAt, nextCombinationAt) - now;\nif (waitMs > 0) {\n    reply.payload = `${Math.ceil(waitMs / 1000)}초 후 ${test.label} 시험을 실행할 수 있습니다.`;\n    return [null, reply];\n}\n\ncontext.set('nextTestAt', now + (id === 'ai' ? 12000 : 6000));\nif (test.combination) context.set('nextCombinationAt', now + 16000);\nreply.payload = `${test.label} 시험 발행을 요청했습니다.`;\nreturn [{\n    topic: test.topic,\n    payload: {\n        sensor_id: test.sensorId,\n        event: test.event,\n        status: test.status,\n        source: 'nodered_sensor_test',\n        reason: 'manual_test',\n        ts_ms: now\n    }\n}, reply];",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "context.set('brokerConnected', false);",
+    "finalize": "",
+    "libs": [],
+    "x": 450,
+    "y": 80,
+    "wires": [["9f3c24de02a74366"], ["9f3c24de02a74363"]]
+  },
+  {
+    "id": "9f3c24de02a74366",
+    "type": "mqtt out",
+    "z": "9f3c24de02a74360",
+    "name": "선택한 센서 이벤트 발행",
+    "topic": "",
+    "qos": "0",
+    "retain": "false",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "broker": "b523fc1a6ce21a50",
+    "x": 720,
+    "y": 80,
+    "wires": []
+  }
+]
