@@ -1,45 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="48dp"
     android:height="48dp"
     android:viewportWidth="48"
     android:viewportHeight="48">
-
-    <!-- Background circle -->
+    <!-- 일산화탄소 감지기 -->
     <path
-        android:fillColor="#8300FD"
-        android:pathData="M24,4 C13,4 4,13 4,24 C4,35 13,44 24,44 C35,44 44,35 44,24 C44,13 35,4 24,4 Z" />
+        android:fillColor="#30466C"
+        android:pathData="M12,7H36Q43,7 43,14V34Q43,41 36,41H12Q5,41 5,34V14Q5,7 12,7Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,13H36Q38,13 38,15V28Q38,30 36,30H12Q10,30 10,28V15Q10,13 12,13Z" />
 
-    <!-- CO molecule connector -->
+    <!-- CO 글자 -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="3"
+        android:strokeColor="#30466C"
+        android:strokeWidth="2.6"
         android:strokeLineCap="round"
-        android:pathData="M18,24 L30,24" />
-
-    <!-- Carbon atom -->
+        android:pathData="M21,18C17,15 14.5,18 14.5,21.5C14.5,25 17,28 21,25 M29.5,16.5C27,16.5 25.5,18.5 25.5,21.5C25.5,24.5 27,26.5 29.5,26.5C32,26.5 33.5,24.5 33.5,21.5C33.5,18.5 32,16.5 29.5,16.5Z" />
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M16,16 C11.6,16 8,19.6 8,24 C8,28.4 11.6,32 16,32 C20.4,32 24,28.4 24,24 C24,19.6 20.4,16 16,16 Z" />
-
-    <!-- Oxygen atom -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M32,16 C27.6,16 24,19.6 24,24 C24,28.4 27.6,32 32,32 C36.4,32 40,28.4 40,24 C40,19.6 36.4,16 32,16 Z" />
-
-    <!-- Inner cut for carbon -->
-    <path
-        android:fillColor="#8300FD"
-        android:pathData="M16,20 C13.8,20 12,21.8 12,24 C12,26.2 13.8,28 16,28 C18.2,28 20,26.2 20,24 C20,21.8 18.2,20 16,20 Z" />
-
-    <!-- Inner cut for oxygen -->
-    <path
-        android:fillColor="#8300FD"
-        android:pathData="M32,20 C29.8,20 28,21.8 28,24 C28,26.2 29.8,28 32,28 C34.2,28 36,26.2 36,24 C36,21.8 34.2,20 32,20 Z" />
-
-    <!-- Warning dot -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M24,35 C25.1,35 26,35.9 26,37 C26,38.1 25.1,39 24,39 C22.9,39 22,38.1 22,37 C22,35.9 22.9,35 24,35 Z" />
-
+        android:fillColor="#FFD778"
+        android:pathData="M24,33A2.25,2.25 0,1 1,24 37.5A2.25,2.25 0,1 1,24 33Z" />
 </vector>
