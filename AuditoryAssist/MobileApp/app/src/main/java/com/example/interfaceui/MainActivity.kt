@@ -24,6 +24,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import com.example.interfaceui.broker.BrokerBootstrap
+import com.example.interfaceui.net.CameraRegistryStore
 import com.example.interfaceui.service.LocalMqttAlertService
 import com.example.interfaceui.service.PushAlertService
 import com.example.interfaceui.ui1.CheckActivity
@@ -46,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     private var searching = false
     private var sawConnection = false
 
+    private lateinit var cameraInfo: TextView
     private lateinit var status: TextView
 
     private val askPermission = registerForActivityResult(
@@ -59,6 +61,7 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
 
+        cameraInfo = findViewById(R.id.homeCameraInfo)
         status = findViewById(R.id.homeStatus)
 
         ViewCompat.setOnApplyWindowInsetsListener(
@@ -133,6 +136,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun render(now: Long) {
+        val camera = CameraRegistryStore.snapshot(this)
+        val address = camera.lastUrl ?: getString(R.string.camera_no_address)
+        val info = getString(R.string.camera_home_info, getString(camera.status), address)
+        if (cameraInfo.text.toString() != info) cameraInfo.text = info
+
         val helper = MqttHelper.instance
         val connected = helper?.isConnected == true
 
