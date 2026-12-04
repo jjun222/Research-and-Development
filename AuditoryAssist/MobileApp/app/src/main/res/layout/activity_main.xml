@@ -82,14 +82,15 @@
                 android:text="@string/camera_button" />
 
             <TextView
-                android:id="@+id/homeCameraInfo"
+                android:id="@+id/homeCameraOffline"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="@string/camera_wait_registry"
+                android:accessibilityLiveRegion="polite"
+                android:text="@string/camera_offline"
                 android:textColor="?attr/colorOnSurface"
-                android:textIsSelectable="true"
-                android:textSize="16sp" />
+                android:textSize="16sp"
+                android:visibility="gone" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnMoveCheck"
