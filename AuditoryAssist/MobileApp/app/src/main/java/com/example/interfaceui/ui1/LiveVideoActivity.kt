@@ -1,169 +1,155 @@
 package com.example.interfaceui.ui1
 
-import android.content.pm.ActivityInfo
-import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.View
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import com.example.interfaceui.MqttHelper
 import com.example.interfaceui.R
-import com.example.interfaceui.broker.BrokerPrefs
+import com.example.interfaceui.broker.BrokerBootstrap
+import com.example.interfaceui.net.CameraRegistryStore
 import com.example.interfaceui.net.MjpegReader
 import com.example.interfaceui.util.setupToolbarBack
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.system.measureTimeMillis
+import kotlinx.coroutines.withContext
+import java.io.IOException
 
 class LiveVideoActivity : AppCompatActivity() {
-    private lateinit var img: ImageView
-    private lateinit var tvStatus: TextView
-    private lateinit var tvFps: TextView
+    private lateinit var frame: ImageView
+    private lateinit var status: TextView
+    private lateinit var fps: TextView
+    private lateinit var retry: View
+    private val handler = Handler(Looper.getMainLooper())
+    private var target: String? = null
+    private var reader: MjpegReader? = null
+    private var job: Job? = null
+    private var retryAfter = 0L
+    private var nextDiscovery = 0L
+    private var discovering = false
 
-    private var streamJob: Job? = null
-    private val stopping = AtomicBoolean(false)
-
-    private var streamUrl: String? = null
+    private val tick = object : Runnable {
+        override fun run() {
+            refresh()
+            handler.postDelayed(this, 500L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_live_video)
-
-        setupToolbarBack()
-
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        setupToolbarBack(titleText = getString(R.string.camera_button))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-        img = findViewById(R.id.imgFrame)
-        tvStatus = findViewById(R.id.tvStatus)
-        tvFps = findViewById(R.id.tvFps)
-
-        findViewById<com.google.android.material.button.MaterialButton>(R.id.btnReconnect)
-            .setOnClickListener { restartStream() }
+        frame = findViewById(R.id.imgFrame)
+        status = findViewById(R.id.tvStatus)
+        fps = findViewById(R.id.tvFps)
+        retry = findViewById(R.id.btnReconnect)
+        retry.setOnClickListener { refresh(force = true) }
     }
 
     override fun onStart() {
         super.onStart()
-        startStream()
+        nextDiscovery = SystemClock.elapsedRealtime() + 30_000L
+        tick.run()
     }
 
     override fun onStop() {
+        handler.removeCallbacks(tick)
+        target = null
+        stopReader()
         super.onStop()
-        stopStream()
     }
 
-    private fun resolveStreamUrl(): String? {
-        val fromIntent = intent.getStringExtra(EXTRA_VIDEO_URL)
-            ?.trim()
-            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-
-        if (!fromIntent.isNullOrBlank()) return fromIntent
-
-        val saved = BrokerPrefs.getVideoUrlOrNull(applicationContext)
-        if (!saved.isNullOrBlank()) return saved
-
-        return DEFAULT_AI_CAMERA_URL
-    }
-
-    private fun startStream() {
-        if (streamJob?.isActive == true) return
-
-        streamUrl = resolveStreamUrl()
-        val url = streamUrl
-
-        if (url.isNullOrBlank()) {
-            tvStatus.text = "카메라 영상 주소가 설정되지 않았습니다."
-
-            Toast.makeText(
-                this,
-                "AI 카메라 주소가 없습니다. MQTT registry 수신 또는 Wi-Fi 설정을 확인하세요.",
-                Toast.LENGTH_SHORT
-            ).show()
-
-            return
-        }
-
-        stopping.set(false)
-        tvStatus.text = "연결 중… ($url)"
-
-        val reader = MjpegReader()
-
-        streamJob = lifecycleScope.launch(Dispatchers.IO) {
-            var lastTs = System.nanoTime()
-
-            try {
-                reader.read(
-                    url = url,
-                    onFrame = { bmp: Bitmap ->
-                        val elapsed = measureTimeMillis {
-                            lifecycleScope.launch(Dispatchers.Main) {
-                                img.setImageBitmap(bmp)
-
-                                val now = System.nanoTime()
-                                val fps = 1_000_000_000.0 / (now - lastTs).coerceAtLeast(1)
-                                tvFps.text = "FPS: ${"%.2f".format(fps)}"
-                                lastTs = now
-                            }
-                        }
-
-                        if (elapsed > 30) {
-                            // 필요 시 frame 처리 지연 측정용으로 사용
-                        }
-                    },
-                    onConnected = {
-                        lifecycleScope.launch(Dispatchers.Main) {
-                            tvStatus.text = "연결됨"
-                        }
-                    },
-                    onDisconnected = { th ->
-                        lifecycleScope.launch(Dispatchers.Main) {
-                            tvStatus.text = "연결 끊김"
-
-                            if (th != null) {
-                                Toast.makeText(
-                                    this@LiveVideoActivity,
-                                    "스트림 오류: ${th.message ?: th.javaClass.simpleName}",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    },
-                    cancelRequested = { stopping.get() || !isActive }
-                )
-            } catch (_: Exception) {
-                // MjpegReader의 onDisconnected에서 화면 표시 처리
+    private fun refresh(force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (MqttHelper.instance?.isConnected == true) {
+            nextDiscovery = now + 30_000L
+        } else if (!discovering && now >= nextDiscovery) {
+            discovering = true
+            nextDiscovery = now + 30_000L
+            BrokerBootstrap.prepare(applicationContext) {
+                runOnUiThread { discovering = false }
             }
         }
-    }
 
-    private fun stopStream() {
-        stopping.set(true)
-
-        val job = streamJob ?: return
-        streamJob = null
-
-        lifecycleScope.launch {
-            try {
-                job.cancelAndJoin()
-            } catch (_: Exception) {
-            }
+        val camera = CameraRegistryStore.snapshot(this)
+        val url = camera.playableUrl
+        if (url != target || force) {
+            stopReader()
+            target = url
+            retryAfter = 0L
+        }
+        retry.isEnabled = url != null
+        if (url == null) {
+            status.setText(camera.status)
+        } else if (reader == null && now >= retryAfter) {
+            startReader(url)
         }
     }
 
-    private fun restartStream() {
-        stopStream()
-        streamUrl = null
-        startStream()
+    private fun stopReader() {
+        val old = reader
+        reader = null
+        old?.cancel()
+        job?.cancel()
+        job = null
+        frame.setImageDrawable(null)
+        fps.visibility = View.GONE
     }
 
-    companion object {
-        const val EXTRA_VIDEO_URL = "video_url"
-        private const val DEFAULT_AI_CAMERA_URL = "http://ai-camera.local:5055/video"
+    private fun startReader(url: String) {
+        val active = MjpegReader(url)
+        reader = active
+        status.setText(R.string.camera_connecting)
+        job = lifecycleScope.launch {
+            var firstFrameAt = 0L
+            var frames = 0
+            try {
+                withContext(Dispatchers.IO) {
+                    active.read { image ->
+                        withContext(Dispatchers.Main.immediate) {
+                            if (reader === active) {
+                                frame.setImageBitmap(image)
+                                val now = SystemClock.elapsedRealtime()
+                                if (firstFrameAt == 0L) {
+                                    status.setText(R.string.camera_playing)
+                                    firstFrameAt = now
+                                } else {
+                                    frames++
+                                    val elapsed = now - firstFrameAt
+                                    if (elapsed >= 1_000L) {
+                                        fps.text = getString(R.string.camera_fps, frames * 1000.0 / elapsed)
+                                        fps.visibility = View.VISIBLE
+                                        firstFrameAt = now
+                                        frames = 0
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: IOException) {
+                if (reader === active) Log.w("FireCamera", "MJPEG 수신 실패", failure)
+            } finally {
+                if (reader === active) {
+                    reader = null
+                    frame.setImageDrawable(null)
+                    fps.visibility = View.GONE
+                    status.setText(R.string.camera_retrying)
+                    retryAfter = SystemClock.elapsedRealtime() + 3_000L
+                }
+            }
+        }
     }
 }
