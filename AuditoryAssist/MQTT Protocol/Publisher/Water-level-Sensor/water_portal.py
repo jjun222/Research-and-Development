@@ -1,3 +1,6 @@
+import sys
+import time
+
 import water_config as config
 from wifi_setup import SetupPortal as WifiSetupPortal
 
