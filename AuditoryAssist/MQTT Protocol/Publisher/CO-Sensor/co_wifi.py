@@ -1,43 +1,23 @@
-import machine
 import network
 import os
 import socket
 import time
 import ujson
 
-import co_config as settings
-import co_device as device
+if __name__ == "co_wifi":
+    import co_config as settings
+    import co_device as device
+    DEVICE_NAME = "일산화탄소 센서"
+elif __name__ == "gas_wifi":
+    import gas_config as settings
+    import gas_device as device
+    DEVICE_NAME = "가스 센서"
+else:
+    raise ImportError("Save as co_wifi.py or gas_wifi.py")
 
 
 wlan = None
 MQTT_BROKER = ""
-
-
-HTML_FORM = """\
-HTTP/1.1 200 OK\r
-Content-Type: text/html; charset=utf-8\r
-\r
-<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"><title>WiFi 설정</title></head>
-<body>
-<h2>Wi-Fi / MQTT 설정</h2>
-<form method="POST" action="/save">
-  SSID: <input name="ssid"><br>
-  PW: <input name="pw" type="password"><br>
-  Broker IP: <input name="broker" value="%s"><br>
-  <small>비워두면 같은 네트워크에서 MQTT Broker를 자동 검색합니다.</small><br>
-  <button type="submit">저장</button>
-</form>
-</body>
-</html>
-""" % settings.DEFAULT_BROKER_IP
-HTML_SAVED = """\
-HTTP/1.1 200 OK\r
-Content-Type: text/html; charset=utf-8\r
-\r
-<html><body><p>저장되었습니다. 3초 후 재부팅합니다.</p></body></html>
-"""
 
 
 def get_ip():
@@ -64,37 +44,11 @@ def save_wifi_config(ssid, pw, broker_ip=None):
     cfg = {"ssid": ssid, "password": pw}
     if broker_ip:
         cfg["broker"] = broker_ip
-    with open(settings.CONFIG_PATH, "w") as f:
+    temp_path = settings.CONFIG_PATH + ".tmp"
+    with open(temp_path, "w") as f:
         f.write(ujson.dumps(cfg))
-    print("✅ Wi-Fi 설정 저장 완료")
-
-
-def url_decode(s):
-    out = ""
-    i = 0
-    while i < len(s):
-        c = s[i]
-        if c == "+":
-            out += " "
-        elif c == "%" and i + 2 < len(s):
-            try:
-                out += chr(int(s[i + 1:i + 3], 16))
-                i += 2
-            except Exception:
-                out += c
-        else:
-            out += c
-        i += 1
-    return out
-
-
-def parse_form(body):
-    out = {}
-    for p in body.split("&"):
-        if "=" in p:
-            k, v = p.split("=", 1)
-            out[k] = url_decode(v)
-    return out
+    os.rename(temp_path, settings.CONFIG_PATH)
+    print("Wi-Fi 설정 저장 완료")
 
 
 def reset_wifi_interface():
@@ -160,8 +114,7 @@ def discover_mqtt_broker(timeout_ms=settings.DISCOVERY_TIMEOUT_MS):
     판단서버가 UDP 30303에서 MQTT_DISCOVER 요청에 응답해야 한다.
 
     실패해도 예외를 밖으로 던지지 않고 None을 반환한다.
-    학교 Wi-Fi에서 UDP broadcast가 막힐 수 있으므로,
-    실패 시 AP 설정 모드에서 Broker IP 수동 입력을 사용할 수 있다.
+    중앙 서버와 센서 사이에 UDP broadcast가 전달되어야 한다.
     """
     s = None
     try:
@@ -274,8 +227,7 @@ def connect_wifi_from_config():
             else:
                 print("⚠️ Wi-Fi 연결은 성공했지만 MQTT Broker를 찾지 못했습니다. MQTT 연결 루프에서 재시도합니다.")
 
-            # Wi-Fi 자체는 연결되었으므로 AP 모드로 바로 빠지지 않는다.
-            # Broker가 늦게 켜지는 경우 mqtt_connect()에서 discovery를 계속 재시도한다.
+            # Wi-Fi가 연결되면 MQTT 연결 루프에서 중앙 서버 검색을 재시도한다.
             return True
 
     if settings.WIFI_SSID and settings.WIFI_PASSWORD and try_connect_wifi(settings.WIFI_SSID, settings.WIFI_PASSWORD):
@@ -299,50 +251,15 @@ def wifi_ensure():
 
 
 def start_config_portal():
+    from wifi_setup import SetupPortal
+
     network.WLAN(network.STA_IF).active(False)
-
     ap = network.WLAN(network.AP_IF)
-    ap.config(essid=settings.AP_SSID, password=settings.AP_PW)
-    ap.active(True)
-    print("📶 AP 모드 시작:", ap.ifconfig())
-
-    addr = socket.getaddrinfo("0.0.0.0", 80)[0][-1]
-    s = socket.socket()
-    try:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    except Exception:
-        pass
-    s.bind(addr)
-    s.listen(1)
-
+    portal = SetupPortal(ap, save_wifi_config, settings, DEVICE_NAME)
     while True:
-        cl, addr = s.accept()
-        print("새 접속:", addr)
-        req = cl.recv(1024)
-        try:
-            req_str = req.decode()
-        except Exception:
-            req_str = ""
-
-        if "POST /save" in req_str:
-            body = req_str.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in req_str else ""
-            form = parse_form(body)
-            ssid = form.get("ssid", "").strip()
-            pw = form.get("pw", "").strip()
-            broker = form.get("broker", "").strip()
-
-            if ssid and pw:
-                save_wifi_config(ssid, pw, broker or None)
-                cl.send(HTML_SAVED.encode())
-                cl.close()
-                time.sleep(3)
-                machine.reset()
-            else:
-                cl.send(HTML_FORM.encode())
-                cl.close()
-        else:
-            cl.send(HTML_FORM.encode())
-            cl.close()
+        device.feed_wdt()
+        portal.service(time.ticks_ms())
+        time.sleep_ms(20)
 
 
 def startup_wifi_or_portal():
