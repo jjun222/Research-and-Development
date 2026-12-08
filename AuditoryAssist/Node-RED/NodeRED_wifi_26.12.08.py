@@ -1,226 +1,196 @@
 #!/usr/bin/env python3
 import json
-import os
 import subprocess
-import threading
 import time
 from http.server import HTTPServer
+from pathlib import Path
 
 from wifi_portal_ui import WifiSetupHandler, save_wifi_config
 
 
-CONFIG_PATH = "/opt/nodered_wifi_portal/wifi_config.json"
-
+CONFIG_PATH = Path("/opt/nodered_wifi_portal/wifi_config.json")
+WIFI_IFACE = "wlan0"
 AP_SSID = "NodeRED-Setup"
 AP_PASSWORD = "123456789"
-WIFI_IFACE = "wlan0"
+AP_PROFILE = "NodeRED-Hotspot"
+AP_IP = "10.42.0.1"
 HTTP_PORT = 80
 
-NM_READY_TIMEOUT = 45
-SSID_WAIT_TIMEOUT = 120
-CONNECT_RETRIES = 3
-CONNECT_WAIT_EACH = 25
-SCAN_INTERVAL = 5
-
-HOTSPOT_CONN_NAME = "NodeRED-Hotspot"
+OFFLINE_SECONDS = 60
+CHECK_SECONDS = 3
+RETRY_SECONDS = 15
 
 
-def run_cmd(cmd, check=False):
-    """nmcli 명령을 실행하고, 비밀번호를 제거한 출력만 기록한다."""
-    safe_cmd = list(cmd)
-    secrets = set()
-    for index, arg in enumerate(cmd[:-1]):
-        if arg == "password":
-            secret = cmd[index + 1]
-            if secret:
-                secrets.add(secret)
-                safe_cmd[index + 1] = "***"
-
-    def redact(message):
-        for secret in sorted(secrets, key=len, reverse=True):
-            message = message.replace(secret, "***")
-        return message
-
-    print("[CMD]", redact(" ".join(safe_cmd)))
+def nmcli(*args, wait=3, timeout=4, report=False, secret=""):
+    label = " ".join(args[:3])
     try:
         result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            ["/usr/bin/nmcli", "--wait", str(wait), "--escape", "no", *args],
+            capture_output=True,
             text=True,
-            check=check,
+            timeout=timeout,
         )
-        if result.stdout:
-            print("[OUT]", redact(result.stdout.strip()))
-        if result.stderr:
-            print("[ERR]", redact(result.stderr.strip()))
-        return result
-    except subprocess.CalledProcessError as error:
-        print("[ERR] 명령 실행 실패 (returncode={})".format(error.returncode))
-        return None
-    except Exception as error:
-        print("[ERR] run_cmd 예외:", redact(str(error)))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        if report:
+            print(f"nmcli 실패 ({label}): {type(error).__name__}")
         return None
 
+    if result.returncode == 0:
+        return result.stdout.rstrip("\n")
 
-def wait_nm_ready(timeout_sec=NM_READY_TIMEOUT):
-    start = time.time()
-    while time.time() - start < timeout_sec:
-        res = run_cmd(["nmcli", "-t", "-f", "RUNNING", "general"])
-        out = (res.stdout or "").strip().lower() if res else ""
-        if out == "running":
-            print("✅ NetworkManager RUNNING")
-            return True
-        print("⏳ NetworkManager 대기 중...")
-        time.sleep(2)
-
-    print("⚠️ NetworkManager 준비 타임아웃. 계속 진행합니다.")
-    return False
+    if report:
+        message = result.stderr.strip() or result.stdout.strip()
+        if secret:
+            message = message.replace(secret, "***")
+        print(f"nmcli 실패 ({label}, 코드 {result.returncode}): {message}")
+    return None
 
 
-def get_wifi_state_and_conn():
-    result = run_cmd(["nmcli", "-t", "-f", "DEVICE,STATE,CONNECTION", "dev"])
-    if not result or not result.stdout:
-        return None, None
+def wifi_snapshot():
+    state_text = nmcli("-g", "GENERAL.STATE", "device", "show", WIFI_IFACE)
+    state = (state_text or "").partition(" ")[0]
+    if state != "100":
+        return state, "", "", ""
 
-    for line in result.stdout.strip().splitlines():
-        parts = line.split(":")
-        if len(parts) < 2:
+    rows = nmcli("-t", "-f", "UUID,DEVICE", "connection", "show", "--active")
+    for row in (rows or "").splitlines():
+        uuid, _, device = row.partition(":")
+        if device != WIFI_IFACE:
             continue
-        dev = parts[0]
-        state = parts[1]
-        conn = parts[2] if len(parts) >= 3 else ""
-        if dev == WIFI_IFACE:
-            return state.strip(), (conn or "").strip()
 
-    return None, None
+        mode = nmcli("-g", "802-11-wireless.mode", "connection", "show", "uuid", uuid)
+        addresses = nmcli("-g", "IP4.ADDRESS", "device", "show", WIFI_IFACE)
+        address = (addresses or "").partition("\n")[0].partition("/")[0]
+        if not address or address == "--":
+            return state, "", "", ""
 
+        if mode == "ap":
+            profile = nmcli("-g", "connection.id", "connection", "show", "uuid", uuid)
+            return state, mode, profile, address
 
-def is_wifi_connected():
-    state, conn = get_wifi_state_and_conn()
-    if not state:
-        return False
+        if mode in ("infrastructure", "", "--"):
+            return state, "infrastructure", "", address
 
-    if not state.startswith("connected"):
-        return False
-
-    if conn in ("Hotspot", HOTSPOT_CONN_NAME) or conn == AP_SSID:
-        return False
-
-    return True
+    return state, "", "", ""
 
 
-def wait_for_ssid(target_ssid, timeout_sec=SSID_WAIT_TIMEOUT):
-    start = time.time()
-    while time.time() - start < timeout_sec:
-        run_cmd(["nmcli", "dev", "wifi", "rescan", "ifname", WIFI_IFACE])
-        res = run_cmd(["nmcli", "-t", "-f", "SSID", "dev", "wifi", "list", "ifname", WIFI_IFACE])
-
-        ssids = set()
-        if res and res.stdout:
-            for line in res.stdout.splitlines():
-                ssid = line.strip()
-                if ssid:
-                    ssids.add(ssid)
-
-        if target_ssid in ssids:
-            print(f"✅ SSID 발견: {target_ssid}")
-            return True
-
-        elapsed = int(time.time() - start)
-        print(f"⏳ SSID 스캔 대기 중... {elapsed}/{timeout_sec}초")
-        time.sleep(SCAN_INTERVAL)
-
-    print(f"❌ SSID 미발견(타임아웃): {target_ssid}")
-    return False
-
-
-def load_config():
-    if not os.path.exists(CONFIG_PATH):
-        return None
-
+def load_credentials():
     try:
-        with open(CONFIG_PATH, "r") as file:
-            return json.load(file)
-    except Exception as error:
-        print("⚠️ wifi_config.json 로드 실패:", error)
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        ssid = config["ssid"]
+        password = config["password"]
+        if isinstance(ssid, str) and ssid and isinstance(password, str) and password:
+            return ssid, password
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+    print("저장된 Wi-Fi 설정을 읽을 수 없습니다.")
+    return None
 
 
-def try_connect_from_config(timeout_sec=CONNECT_WAIT_EACH):
-    wait_nm_ready()
+def request_reconnect(state, deadline):
+    # NetworkManager가 연결 중이면 진행 중인 시도를 기다린다.
+    if state in ("40", "50", "60", "70", "80", "90"):
+        return
 
-    if is_wifi_connected():
-        print("✅ 이미 Wi-Fi 연결 상태입니다.")
-        return True
+    remaining = deadline - time.monotonic()
+    if remaining <= 3:
+        return
 
-    cfg = load_config()
-    if not cfg:
-        print("⚠️ wifi_config.json 없음 또는 파싱 실패")
-        return False
+    credentials = load_credentials()
+    if credentials is None:
+        # 포털 설정이 없으면 Ubuntu에 저장된 프로필의 자동 연결을 허용한다.
+        nmcli("device", "set", WIFI_IFACE, "autoconnect", "yes", timeout=min(4, remaining))
+        return
 
-    ssid = cfg.get("ssid", "").strip()
-    password = cfg.get("password", "").strip()
-    if not ssid or not password:
-        print("⚠️ config에 ssid/password 없음")
-        return False
-
-    run_cmd(["nmcli", "radio", "wifi", "on"])
-    stop_ap()
-
-    print(f"🔎 SSID 스캔 대기 시작: {ssid} (최대 {SSID_WAIT_TIMEOUT}초)")
-    if not wait_for_ssid(ssid, timeout_sec=SSID_WAIT_TIMEOUT):
-        print("❌ SSID가 안 보여서 연결 시도 불가")
-        return False
-
-    for attempt in range(1, CONNECT_RETRIES + 1):
-        print(f"📡 Wi-Fi 연결 시도 {attempt}/{CONNECT_RETRIES} → SSID='{ssid}'")
-        run_cmd(["nmcli", "dev", "disconnect", WIFI_IFACE])
-
-        res = run_cmd([
-            "nmcli", "dev", "wifi", "connect", ssid,
-            "password", password,
-            "ifname", WIFI_IFACE,
-        ])
-
-        start = time.time()
-        while time.time() - start < timeout_sec:
-            if is_wifi_connected():
-                print("✅ Wi-Fi 연결 성공")
-                return True
-            time.sleep(SCAN_INTERVAL)
-
-        run_cmd(["nmcli", "dev", "wifi", "rescan", "ifname", WIFI_IFACE])
-
-        if res and res.returncode != 0:
-            print("❌ nmcli connect 실패(returncode != 0). 다음 재시도 진행...")
-
-    print("❌ Wi-Fi 연결 실패 (재시도 소진)")
-    return False
+    ssid, password = credentials
+    wait = min(8, int(remaining) - 1)
+    print(f"저장된 Wi-Fi 재연결 시도: {ssid}")
+    nmcli(
+        "device", "wifi", "connect", ssid, "password", password, "ifname", WIFI_IFACE,
+        wait=wait, timeout=min(remaining, wait + 1), report=True, secret=password,
+    )
 
 
-def start_ap():
-    wait_nm_ready()
+def wait_until_setup():
+    disconnected_at = None
+    next_retry_at = 0.0
+    print("Node-RED Wi-Fi 감시 시작")
 
-    print("📶 AP 모드 시작 시도...")
-    run_cmd(["nmcli", "dev", "disconnect", WIFI_IFACE])
-    run_cmd(["nmcli", "radio", "wifi", "on"])
-    run_cmd([
-        "nmcli", "dev", "wifi", "hotspot",
-        "ifname", WIFI_IFACE,
-        "con-name", HOTSPOT_CONN_NAME,
-        "ssid", AP_SSID,
-        "password", AP_PASSWORD,
-    ])
+    while True:
+        state, mode, profile, address = wifi_snapshot()
+        now = time.monotonic()
 
-    print("📶 AP 모드 시작 완료 (SSID: {})".format(AP_SSID))
-    print("➡ 폰/노트북에서 Wi-Fi '{}' 접속 후, 브라우저에서 http://10.42.0.1 열기".format(AP_SSID))
+        if mode == "ap" and profile == AP_PROFILE:
+            return address
+
+        if mode == "infrastructure":
+            if disconnected_at is not None:
+                print(f"Wi-Fi 연결 복구: {address}")
+            disconnected_at = None
+            time.sleep(CHECK_SECONDS)
+            continue
+
+        if disconnected_at is None:
+            disconnected_at = now
+            next_retry_at = now
+            print(f"Wi-Fi 미연결. {OFFLINE_SECONDS}초 동안 연결을 기다립니다.")
+
+        deadline = disconnected_at + OFFLINE_SECONDS
+        if now >= deadline:
+            print(f"Wi-Fi {OFFLINE_SECONDS}초 미연결. 설정용 AP를 시작합니다.")
+            return None
+
+        if now >= next_retry_at:
+            next_retry_at = now + RETRY_SECONDS
+            request_reconnect(state, deadline)
+
+        time.sleep(max(0.0, min(CHECK_SECONDS, deadline - time.monotonic())))
 
 
-def stop_ap():
-    print("📶 AP 모드 종료 시도...")
-    run_cmd(["nmcli", "connection", "down", HOTSPOT_CONN_NAME])
-    run_cmd(["nmcli", "connection", "down", "Hotspot"])
+def start_hotspot():
+    if nmcli("radio", "wifi", "on", report=True) is None:
+        raise RuntimeError("Wi-Fi 라디오를 켜지 못했습니다.")
+
+    settings = (
+        "connection.autoconnect", "no",
+        "802-11-wireless.mode", "ap",
+        "802-11-wireless-security.key-mgmt", "wpa-psk",
+        "802-11-wireless-security.psk", AP_PASSWORD,
+        "ipv4.method", "shared",
+        "ipv4.addresses", f"{AP_IP}/24",
+        "ipv6.method", "disabled",
+    )
+
+    if nmcli("connection", "show", "id", AP_PROFILE) is None:
+        result = nmcli(
+            "connection", "add", "type", "wifi", "ifname", WIFI_IFACE,
+            "con-name", AP_PROFILE, "ssid", AP_SSID, *settings,
+            report=True, secret=AP_PASSWORD,
+        )
+    else:
+        result = nmcli(
+            "connection", "modify", "id", AP_PROFILE,
+            "802-11-wireless.ssid", AP_SSID, *settings,
+            report=True, secret=AP_PASSWORD,
+        )
+
+    if result is None:
+        raise RuntimeError("설정용 AP 프로필을 저장하지 못했습니다.")
+
+    result = nmcli(
+        "connection", "up", "id", AP_PROFILE, "ifname", WIFI_IFACE,
+        wait=20, timeout=22, report=True,
+    )
+    if result is None:
+        raise RuntimeError("설정용 AP를 시작하지 못했습니다. nmcli 로그를 확인하세요.")
+
+    _, mode, profile, address = wifi_snapshot()
+    if mode != "ap" or profile != AP_PROFILE or not address:
+        raise RuntimeError("설정용 AP의 이름 또는 IPv4 주소를 확인하지 못했습니다.")
+    return address
 
 
 class WifiPortalHandler(WifiSetupHandler):
@@ -228,37 +198,28 @@ class WifiPortalHandler(WifiSetupHandler):
     instructions = "중앙 서버가 연결된 네트워크의 Wi-Fi 이름과 비밀번호를 입력해 주세요."
 
     def save_credentials(self, ssid, password):
-        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
         save_wifi_config(CONFIG_PATH, ssid, password)
         print("Wi-Fi 설정 저장 완료")
 
-    def after_save(self):
-        def reboot_later():
-            time.sleep(3)
-            stop_ap()
-            os.system("reboot")
 
-        threading.Thread(target=reboot_later, daemon=True).start()
+def run_portal(address):
+    with HTTPServer((address, HTTP_PORT), WifiPortalHandler) as server:
+        server.saved = False
+        print(f"설정용 AP {AP_SSID} 시작 완료. http://{address}/")
+        while not server.saved:
+            server.handle_request()
 
-
-def run_portal_server():
-    server = HTTPServer(("0.0.0.0", HTTP_PORT), WifiPortalHandler)
-    print(f"🌐 Wi-Fi 설정 포털 실행 중: 0.0.0.0:{HTTP_PORT}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    print("3초 후 서버를 다시 시작합니다.")
+    time.sleep(3)
+    subprocess.run(["/usr/bin/systemctl", "reboot"], check=True)
 
 
 def main():
-    if try_connect_from_config():
-        print("✅ Wi-Fi 연결 OK, 포털 모드로 가지 않고 종료합니다.")
-        return
-
-    start_ap()
-    run_portal_server()
+    nmcli("radio", "wifi", "on", report=True)
+    address = wait_until_setup()
+    if address is None:
+        address = start_hotspot()
+    run_portal(address)
 
 
 if __name__ == "__main__":
