@@ -67,28 +67,43 @@ def wlan_ipv4_addresses():
 
 
 def wifi_snapshot():
-    state_text = nmcli("-g", "GENERAL.STATE", "device", "show", WIFI_IFACE)
-    state = (state_text or "").strip().partition(" ")[0]
+    state_text = nmcli("-g", "GENERAL.STATE", "device", "show", WIFI_IFACE) or ""
+    state = state_text.strip().partition(" ")[0]
+    if state != "100":
+        return state, "", ""
+
     addresses = wlan_ipv4_addresses()
+    if not addresses:
+        return state, "", ""
 
-    if AP_IP in addresses:
-        profile = nmcli("-g", "GENERAL.CONNECTION", "device", "show", WIFI_IFACE)
-        if profile == AP_PROFILE:
+    path = nmcli("-g", "GENERAL.DBUS-PATH", "device", "show", WIFI_IFACE) or ""
+    path = path.strip()
+    if not path.startswith("/org/freedesktop/NetworkManager/Devices/"):
+        return state, "", ""
+
+    try:
+        result = subprocess.run(
+            [
+                "/usr/bin/busctl", "--system", "get-property",
+                "org.freedesktop.NetworkManager", path,
+                "org.freedesktop.NetworkManager.Device.Wireless", "Mode",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return state, "", ""
+
+    mode = result.stdout.split()
+    if mode == ["u", "2"]:
+        return state, "infrastructure", addresses[0]
+
+    if mode == ["u", "3"] and AP_IP in addresses:
+        profile = nmcli("-g", "GENERAL.CONNECTION", "device", "show", WIFI_IFACE) or ""
+        if profile.strip() == AP_PROFILE:
             return state, "ap", AP_IP
-        return state, "", ""
-
-    if state != "100" or not addresses:
-        return state, "", ""
-
-    rows = nmcli("-t", "-f", "UUID,DEVICE", "connection", "show", "--active")
-    for row in (rows or "").splitlines():
-        uuid, _, device = row.partition(":")
-        if device != WIFI_IFACE:
-            continue
-
-        mode = nmcli("-g", "802-11-wireless.mode", "connection", "show", "uuid", uuid)
-        if mode in ("infrastructure", "", "--"):
-            return state, "infrastructure", addresses[0]
 
     return state, "", ""
 
