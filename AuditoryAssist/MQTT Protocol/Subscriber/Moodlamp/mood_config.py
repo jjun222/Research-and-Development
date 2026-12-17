@@ -1,6 +1,11 @@
 DEVICE_ID = "Neopixel_1"
-NEO_PIN = 28
-NUM_LED = 12
+# GPIO 번호. 1층, 2층, 3층 순서이며 각 층은 16구 + 8구다.
+LAYER_PINS = (2, 3, 4)
+PIXELS_PER_LAYER = 24
+
+# 최초 배선 시험용 RGB 채널 상한(1~255). Pico에는 앱에서 요청한 밝기를 저장한다.
+MAX_OUTPUT_LEVEL = 32
+
 START_WITH_DEFAULT_MOOD = True
 DEFAULT_MOOD_RGB = (255, 255, 0)
 DEFAULT_BRIGHTNESS = 255
