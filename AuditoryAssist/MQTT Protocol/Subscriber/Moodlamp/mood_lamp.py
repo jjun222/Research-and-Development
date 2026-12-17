@@ -67,7 +67,15 @@ def save_settings(color, level):
 
 class Lamp:
     def __init__(self):
-        self.pixels = neopixel.NeoPixel(machine.Pin(config.NEO_PIN), config.NUM_LED)
+        self.output_limit = config.MAX_OUTPUT_LEVEL
+        if type(self.output_limit) is not int or not 1 <= self.output_limit <= 255:
+            raise ValueError("MAX_OUTPUT_LEVEL must be 1..255")
+
+        self.layers = []
+        for pin in config.LAYER_PINS:
+            data_pin = machine.Pin(pin, machine.Pin.OUT, value=0)
+            self.layers.append(neopixel.NeoPixel(data_pin, config.PIXELS_PER_LAYER))
+
         saved_rgb, saved_brightness, has_saved = load_settings()
         self.saved_settings = (saved_rgb, saved_brightness) if has_saved else None
         if config.START_WITH_DEFAULT_MOOD:
@@ -86,8 +94,12 @@ class Lamp:
         if color == self.last_color:
             return
         self.last_color = None
-        self.pixels.fill(color)
-        self.pixels.write()
+        # 0은 꺼짐으로 유지하고, 양수 채널은 낮은 밝기에서도 최소 1을 보낸다.
+        physical = tuple((channel * self.output_limit + 254) // 255 for channel in color)
+        for layer in self.layers:
+            layer.fill(physical)
+            layer.write()
+        # 중간에 쓰기가 실패하면 다음 render에서 세 층 모두 다시 보낸다.
         self.last_color = color
 
     def apply_mood(self, rgb, level, now):
@@ -145,7 +157,7 @@ class Lamp:
 
         even_phase = (time.ticks_diff(now, started) // config.BLINK_STEP_MS) % 2 == 0
         if kind == "fire":
-            # Allow the phases to remain distinguishable with a plain red mood.
+            # 평상시 색이 밝은 빨강이면 빨강과 소등을 번갈아 표시한다.
             if base[0] >= 200 and base[1] <= 30 and base[2] <= 30:
                 base = BLACK
             self.output(RED if even_phase else base)
