@@ -1,13 +1,26 @@
 import gc
 import machine
 import time
+import sys
 import ujson
 
 import mood_config as config
-from mood_lamp import Lamp, NAMED_COLORS, RED, brightness_value, color_rgb
+
+from mood_lamp import (
+    Lamp,
+    NAMED_COLORS,
+    RED,
+    brightness_value,
+    color_rgb
+)
+
 from mood_mqtt import Mqtt
 from mood_wifi import Wifi
 
+
+# ============================================================
+# 재부팅 원인 확인
+# ============================================================
 
 def reset_cause():
     value = machine.reset_cause()
@@ -26,173 +39,10 @@ def reset_cause():
 
 
 # ============================================================
-# GP4 자동 재전송 설정
-# ============================================================
-
-# 부팅 후 집중 재전송 유지 시간
-GP4_FAST_MS = 60000
-
-# 부팅 초기 재전송 간격
-GP4_BOOT_STEP_MS = 100
-
-# 색상 변경 후 추가 재전송 간격
-GP4_CHANGE_MS = 60
-
-# 평상시 재전송 간격
-GP4_IDLE_MS = 1000
-
-
-# ============================================================
-# GP4 전용 자동 재전송 관리
-# ============================================================
-
-class GP4Refresh:
-
-    def __init__(self, lamp):
-        self.lamp = lamp
-        self.layer = None
-
-        pins = getattr(config, "LAYER_PINS", ())
-
-        # GPIO 번호를 기준으로 GP4 출력 객체 탐색
-        for pin, layer in zip(
-            pins,
-            getattr(lamp, "layers", ())
-        ):
-            if pin == 4:
-                self.layer = layer
-                break
-
-        # GP4가 없는 구성에서는 기존 기능만 유지
-        if self.layer is None:
-            print("[GP4] 출력 객체 없음. 추가 전송 생략")
-            return
-
-        now = time.ticks_ms()
-
-        self.color = lamp.last_color
-
-        self.fast_until = time.ticks_add(
-            now,
-            GP4_FAST_MS
-        )
-
-        self.due = time.ticks_add(
-            now,
-            GP4_BOOT_STEP_MS
-        )
-
-        self.failed = False
-
-        print(
-            "[GP4] 초기 재전송 시작",
-            GP4_BOOT_STEP_MS,
-            "ms"
-        )
-
-    def service(self, now):
-        if self.layer is None:
-            return
-
-        # 부팅 초기 집중 재전송 종료 확인
-        if (
-            self.fast_until is not None
-            and time.ticks_diff(
-                now,
-                self.fast_until
-            ) >= 0
-        ):
-            self.fast_until = None
-
-            print(
-                "[GP4] 평상시 재전송 전환",
-                GP4_IDLE_MS,
-                "ms"
-            )
-
-        # 새로운 표시 상태가 발생하면
-        # 이전 상태의 재전송 예약을 취소한다.
-        if self.color != self.lamp.last_color:
-            self.color = self.lamp.last_color
-
-            self.due = time.ticks_add(
-                now,
-                GP4_CHANGE_MS
-            )
-
-            return
-
-        # 재전송 시각이 되지 않았으면 즉시 복귀
-        if time.ticks_diff(now, self.due) < 0:
-            return
-
-        # 부팅 초기와 평상시 재전송 간격 구분
-        step = (
-            GP4_BOOT_STEP_MS
-            if self.fast_until is not None
-            else GP4_IDLE_MS
-        )
-
-        self.due = time.ticks_add(now, step)
-
-        try:
-            # mood_lamp.py에서 이미 색상 및 밝기 제한이
-            # 적용된 GP4 최신 픽셀 버퍼만 재전송한다.
-            #
-            # 기존 색상을 별도로 다시 계산하지 않으므로
-            # 화재 경보 및 센서 알림 상태를 유지한다.
-            self.layer.write()
-
-        except (OSError, RuntimeError, ValueError) as error:
-            if not self.failed:
-                print(
-                    "[GP4] 추가 전송 오류:",
-                    error
-                )
-
-            self.failed = True
-
-        else:
-            if self.failed:
-                print("[GP4] 추가 전송 함수 정상 복귀")
-                self.failed = False
-
-
-# ============================================================
-# 부팅 안정화 대기
-# ============================================================
-
-def boot_wait(delay_ms, refresh):
-    end = time.ticks_add(
-        time.ticks_ms(),
-        delay_ms
-    )
-
-    while True:
-        now = time.ticks_ms()
-
-        remaining = time.ticks_diff(
-            end,
-            now
-        )
-
-        if remaining <= 0:
-            return
-
-        time.sleep_ms(
-            min(remaining, GP4_BOOT_STEP_MS)
-        )
-
-        refresh.service(
-            time.ticks_ms()
-        )
-
-
-# ============================================================
 # Pico 내장 LED 부팅 표시
 # ============================================================
 
-def blink_boot_led(refresh=None):
+def blink_boot_led():
     try:
         led = machine.Pin(
             "LED",
@@ -203,15 +53,40 @@ def blink_boot_led(refresh=None):
         return
 
     for _ in range(2):
-        for level in (1, 0):
-            led.value(level)
+        led.value(1)
+        time.sleep_ms(100)
 
-            time.sleep_ms(100)
+        led.value(0)
+        time.sleep_ms(100)
 
-            if refresh is not None:
-                refresh.service(
-                    time.ticks_ms()
-                )
+
+# ============================================================
+# 각 층 NeoPixel 출력 버퍼 확인
+# ============================================================
+
+def show_buffer(lamp, phase):
+    try:
+        # 각 층 첫 번째 픽셀의 RGB 데이터 확인
+        # 실제 LED 수신 및 점등 여부를 확인하는 기능은 아니다.
+        pixels = [
+            (pin, layer[0])
+            for pin, layer in zip(
+                config.LAYER_PINS,
+                lamp.layers
+            )
+        ]
+
+        print(
+            "[BUF]",
+            phase,
+            pixels
+        )
+
+    except Exception as error:
+        print(
+            "[BUF] read error",
+            error
+        )
 
 
 # ============================================================
@@ -273,7 +148,6 @@ class Runtime:
         self.cause = cause
 
         self.mqtt = Mqtt(wifi)
-
         self.mqtt.on_message = self.on_message
 
         self.results = []
@@ -351,6 +225,10 @@ class Runtime:
                 }
             )
 
+    # ========================================================
+    # 앱 무드등 색상 및 밝기 설정
+    # ========================================================
+
     def set_mood(self, data, now):
         request_id = data.get("request_id")
 
@@ -364,13 +242,20 @@ class Runtime:
         if request_id is not None:
             for previous_id, previous_status in self.results:
                 if request_id == previous_id:
+
+                    print(
+                        "[APP] duplicate",
+                        previous_status
+                    )
+
                     self.mood_result(
                         request_id,
                         previous_status
                     )
+
                     return
 
-        # 화재 경보 우선 처리
+        # 화재 경보 진행 중 색상 변경 차단
         if self.lamp.fire_active(now):
             status = "blocked_fire"
 
@@ -395,11 +280,31 @@ class Runtime:
                 status = "invalid_setting"
 
             else:
+                # 새 요청은 기존 색상과 동일하더라도
+                # 전체 층에 데이터를 다시 전송한다.
+                self.lamp.last_color = None
+
                 status = self.lamp.apply_mood(
                     rgb,
                     level,
                     now
                 )
+
+        # 실제 앱 명령 처리 결과 확인
+        print(
+            "[APP] set_mood",
+            status,
+            "rgb",
+            self.lamp.mood_rgb,
+            "brightness",
+            self.lamp.brightness
+        )
+
+        # 현재 LED 버퍼 데이터 확인
+        show_buffer(
+            self.lamp,
+            "set_mood"
+        )
 
         if request_id is not None:
             if len(self.results) >= config.RESULT_CACHE_SIZE:
@@ -413,6 +318,10 @@ class Runtime:
             request_id,
             status
         )
+
+    # ========================================================
+    # 화재 확정 처리
+    # ========================================================
 
     def fire(self, data, now):
         key = fire_key(data)
@@ -450,6 +359,10 @@ class Runtime:
             now
         )
 
+    # ========================================================
+    # 수신 명령 처리
+    # ========================================================
+
     def apply_command(self, command, data, now):
 
         # 화재 확정 명령
@@ -465,7 +378,7 @@ class Runtime:
             self.set_mood(data, now)
             return
 
-        # 화재 경보 진행 중 다른 명령 차단
+        # 화재 경보 중 다른 이벤트 차단
         if self.lamp.fire_active(now):
             return
 
@@ -513,7 +426,7 @@ class Runtime:
 
             command = "hex_flash"
 
-        # 지정 색상 표시
+        # 지정 색상 출력
         if command == "hex_flash":
             try:
                 rgb = color_rgb(
@@ -565,9 +478,13 @@ class Runtime:
                 cmd=command[:48]
             )
 
+    # ========================================================
+    # MQTT 메시지 수신
+    # ========================================================
+
     def on_message(self, topic, payload):
 
-        # 장치 등록 요청 처리
+        # 장치 등록 요청
         if topic == config.TOPIC_REQ.encode():
             self.publish_hello()
             return
@@ -626,50 +543,90 @@ class Runtime:
 
 
 # ============================================================
-# 메인 실행 함수
+# 오류 상세 출력
 # ============================================================
 
 def run():
+    try:
+        _run()
 
-    # 부팅 원인 확인
+    except Exception as error:
+        sys.print_exception(error)
+        raise
+
+
+# ============================================================
+# 메인 실행 함수
+# ============================================================
+
+def _run():
+
     cause = reset_cause()
 
-    # 무드등 초기화
+    print(
+        "[BOOT] recovery-1",
+        config.DEVICE_ID,
+        cause
+    )
+
+    # 현재 실제로 불러온 LED 설정 확인
+    print(
+        "[LED] pins",
+        getattr(config, "LAYER_PINS", None),
+        "count",
+        getattr(config, "PIXELS_PER_LAYER", None),
+        "limit",
+        getattr(config, "MAX_OUTPUT_LEVEL", None)
+    )
+
+    # 무드등 객체 초기화
     lamp = Lamp()
 
-    # 최초 평상시 색상 출력
+    # 최초 초기 색상 출력
     lamp.render(
         time.ticks_ms()
     )
 
-    # GP4 전용 자동 재전송 초기화
-    refresh = GP4Refresh(lamp)
+    # 초기 LED 데이터 확인
+    show_buffer(
+        lamp,
+        "boot"
+    )
 
     # Pico 내장 LED 부팅 표시
-    blink_boot_led(refresh)
+    blink_boot_led()
 
     # 기존 부팅 안정화 시간 유지
+    cold = cause in (
+        "PWRON_RESET",
+        "HARD_RESET",
+        "WDT_RESET"
+    )
+
     boot_delay = (
         config.COLD_BOOT_MS
-        if cause in (
-            "PWRON_RESET",
-            "HARD_RESET",
-            "WDT_RESET"
-        )
+        if cold
         else config.SOFT_BOOT_MS
     )
 
     print(
-        "무드등 시작:",
-        config.DEVICE_ID,
-        "부팅 안정화 ms:",
+        "[BOOT] wait ms",
         boot_delay
     )
 
-    # 부팅 안정화 대기 중 GP4 데이터 재전송
-    boot_wait(
-        boot_delay,
-        refresh
+    time.sleep_ms(boot_delay)
+
+    # 부팅 안정화 시간이 지난 후
+    # 세 층에 초기 색상 데이터를 한 번 더 전송
+    lamp.last_color = None
+
+    lamp.render(
+        time.ticks_ms()
+    )
+
+    show_buffer(
+        lamp,
+        "after_wait"
     )
 
     # Wi-Fi 및 MQTT 초기화
@@ -712,7 +669,7 @@ def run():
         if watchdog is not None:
             watchdog.feed()
 
-        # 현재 LED 출력 상태 갱신
+        # 현재 LED 상태 갱신
         lamp.render(
             time.ticks_ms()
         )
@@ -722,20 +679,15 @@ def run():
             time.ticks_ms()
         )
 
-        # MQTT 연결 및 수신 관리
+        # MQTT 연결 및 명령 수신
         runtime.mqtt.service(
             time.ticks_ms()
         )
 
         now = time.ticks_ms()
 
-        # MQTT 명령 반영 후 LED 상태 재확인
+        # 수신된 명령의 LED 출력 상태 갱신
         lamp.render(now)
-
-        # GP4에 최신 LED 데이터 자동 재전송
-        refresh.service(
-            time.ticks_ms()
-        )
 
         # MQTT 연결 완료 및 재연결 처리
         if runtime.mqtt.connection_id != connection_id:
@@ -753,7 +705,7 @@ def run():
             )
 
             next_heartbeat = time.ticks_add(
-                time.ticks_ms(),
+                now,
                 config.HEARTBEAT_MS
             )
 
@@ -773,7 +725,7 @@ def run():
                 runtime.publish_hello()
 
                 next_heartbeat = time.ticks_add(
-                    now,
+                    time.ticks_ms(),
                     config.HEARTBEAT_MS
                 )
 
@@ -790,7 +742,7 @@ def run():
                 config.GC_MS
             )
 
-        # 기존 메인 루프 대기 시간 유지
+        # 기존 메인 루프 대기 시간
         time.sleep_ms(
             config.LOOP_MS
         )
